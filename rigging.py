@@ -257,6 +257,37 @@ CONTROL_ROLL_REFERENCES: dict[str, tuple[float, float, float]] = {
 
 PELVIS_DOWN_MAX_ANGLE: float = 45.0
 FOOT_HORIZONTAL_MAX_ANGLE: float = 45.0
+AIMED_CHILD_MAX_ANGLE: float = 1.0
+
+
+def fit_bone_lengths(edit_bones: bpy.types.ArmatureEditBones) -> int:
+    """Put each tail on the child its bone points at, since glTF stores no lengths and IK reaches for the tails."""
+    fitted = 0
+    for edit_bone in edit_bones:
+        direction = edit_bone.tail - edit_bone.head
+        if direction.length < 1e-9:
+            continue
+        aimed = [
+            child
+            for child in edit_bone.children
+            if (child.head - edit_bone.head).length > 1e-6
+            and math.degrees(direction.angle(child.head - edit_bone.head))
+            < AIMED_CHILD_MAX_ANGLE
+        ]
+        if not aimed:
+            continue
+        nearest = min(aimed, key=lambda child: (child.head - edit_bone.head).length)
+        if (nearest.head - edit_bone.tail).length > 1e-6:
+            edit_bone.tail = nearest.head.copy()
+            fitted += 1
+    for edit_bone in edit_bones:
+        parent = edit_bone.parent
+        if edit_bone.children or parent is None:
+            continue
+        if edit_bone.length > 2.0 * parent.length:
+            edit_bone.length = 0.5 * parent.length
+            fitted += 1
+    return fitted
 
 
 def diagnose_skeleton(

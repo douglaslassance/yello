@@ -469,6 +469,9 @@ class BuildControlRigOperator(bpy.types.Operator):
         rigging.remove_control_rig_bones(skeleton)
 
         bpy.ops.object.mode_set(mode="EDIT")
+        fitted = rigging.fit_bone_lengths(skeleton.data.edit_bones)
+        if fitted:
+            self.report({"INFO"}, f"Fitted {fitted} bone lengths to their children.")
         if self.minimize_bone_rolls and self.mode == rigging.BUILD_MODE_STRICT:
             for edit_bone in skeleton.data.edit_bones:
                 _minimize_bone_roll(edit_bone)
