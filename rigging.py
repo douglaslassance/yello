@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import re
 import urllib.error
 from collections.abc import Callable
 from pathlib import Path
@@ -236,8 +237,16 @@ def _parse_systems(
     return systems or None
 
 
-CONTROL_SUFFIX: str = "_Control"
-MECHANISM_SUFFIX: str = "_Mechanism"
+CONTROL_SUFFIX: str = "_Ctrl"
+MECHANISM_SUFFIX: str = "_Mch"
+ROOT_CONTROL: str = "Root_Ctrl"
+FINGER_WORDS: dict[str, str] = {
+    "thumb": "Thumb",
+    "index": "Finger1",
+    "middle": "Finger2",
+    "ring": "Finger3",
+    "pinky": "Finger4",
+}
 CONTROL_RIG_CONSTRAINT_NAME: str = "Control Rig"
 RETARGET_CONSTRAINT_NAME: str = "Retarget"
 SYSTEMS_PROPERTY_NAME: str = "yello_systems"
@@ -361,7 +370,7 @@ def match_bones(
 ) -> tuple[list[tuple[str, str]] | None, str, str]:
     """Ask Ollama to match source bones to target bones by anatomical role.
 
-    For each armature, if control bones (containing '_Control') are present
+    For each armature, if control bones (containing '_Ctrl') are present
     only those are sent to Ollama. Otherwise all bones are sent.
 
     Returns (pairs, message, raw) where pairs is a list of (source, target)
@@ -784,8 +793,9 @@ def _assign_shape(
 
 
 def _finger_ctrl_name(system: SystemDict, index: int) -> str:
-    """Return the control bone name for a finger bone at a given index."""
-    return f"{system['name'].capitalize()}.{index + 1:03d}_Control.{system['side']}"
+    """Return a finger joint's control name, numbered by role so actions transfer between hands."""
+    word = FINGER_WORDS.get(system["name"], system["name"].capitalize())
+    return f"Arm_Hand_{word}_Joint{index + 1}{CONTROL_SUFFIX}_{system['side']}"
 
 
 def _build_spine_system(
@@ -809,7 +819,7 @@ def _build_spine_system(
         bone_length = max(bone_len, 0.05)
         pelvis_edit_bone = _new_edit_bone(
             edit_bones,
-            "Pelvis_Control",
+            "Spine_Pelvis_Ctrl",
             pelvis_base,
             pelvis_base + mathutils.Vector((0.0, 0.0, bone_length)),
             0.0,
@@ -818,7 +828,7 @@ def _build_spine_system(
         )
         hips_edit_bone = _new_edit_bone(
             edit_bones,
-            "Hips_Control",
+            "Spine_Hips_Ctrl",
             pelvis_base,
             pelvis_base + mathutils.Vector((0.0, 0.0, -max(bone_len * 0.5, 0.05))),
             0.0,
@@ -833,7 +843,7 @@ def _build_spine_system(
     if chain:
         chest_edit_bone = _new_control_bone(
             edit_bones,
-            "Chest_Control",
+            "Spine_Chest_Ctrl",
             bone_data[chain[-1]],
             "spine",
             pelvis_edit_bone or root_edit_bone,
@@ -856,7 +866,7 @@ def _build_arm_system(
     if system.get("shoulder") and system["shoulder"] in bone_data:
         shoulder_edit_bone = _new_control_bone(
             edit_bones,
-            f"Shoulder_Control.{side}",
+            f"Arm_Shoulder_Ctrl_{side}",
             bone_data[system["shoulder"]],
             "arm",
             parent_edit_bone,
@@ -867,7 +877,7 @@ def _build_arm_system(
     upper_arm_bone = bone_data[system["upper_arm"]]
     upper_arm_edit_bone = _new_control_bone(
         edit_bones,
-        f"UpperArm_Control.{side}",
+        f"Arm_Upper_Ctrl_{side}",
         upper_arm_bone,
         "arm",
         arm_root,
@@ -877,7 +887,7 @@ def _build_arm_system(
     forearm_bone = bone_data[system["forearm"]]
     forearm_edit_bone = _new_control_bone(
         edit_bones,
-        f"Forearm_Control.{side}",
+        f"Arm_Lower_Ctrl_{side}",
         forearm_bone,
         "arm",
         upper_arm_edit_bone,
@@ -888,7 +898,7 @@ def _build_arm_system(
     hand_bone = bone_data[system["hand"]]
     hand_edit_bone = _new_control_bone(
         edit_bones,
-        f"Hand_Control.{side}",
+        f"Arm_Hand_Ctrl_{side}",
         hand_bone,
         "arm",
         forearm_edit_bone,
@@ -905,11 +915,11 @@ def _build_leg_system(
 ) -> None:
     """Build leg IK control bones with a reverse-foot roll pivot chain.
 
-    Leg_Target (master), Leg_Pole, and all foot pivots are parented to World.
-    The reverse foot pivot chain ends at IK_Target which is the actual leg IK target.
+    Leg_IK (master), Leg_Pole, and all foot pivots are parented to Root.
+    The reverse foot pivot chain ends at Leg_Foot which is the actual leg IK target.
     """
     side = system["side"]
-    root_edit_bone = edit_bones.get("World_Control")
+    root_edit_bone = edit_bones.get(ROOT_CONTROL)
     upper_leg_bone = bone_data[system["upper_leg"]]
     lower_leg_bone = bone_data[system["lower_leg"]]
     foot_bone = bone_data[system["foot"]]
@@ -929,7 +939,7 @@ def _build_leg_system(
     foot_horiz_tail = foot_bone["head"] - foot_dir_horiz * foot_len
     leg_target_edit_bone = _new_edit_bone(
         edit_bones,
-        f"Leg_Target_Control.{side}",
+        f"Leg_IK_Ctrl_{side}",
         foot_bone["head"],
         foot_horiz_tail,
         0.0,
@@ -937,19 +947,19 @@ def _build_leg_system(
     )
     ball_edit_bone = _new_edit_bone(
         edit_bones,
-        f"Ball_Control.{side}",
+        f"Leg_Roll_Ctrl_{side}",
         ball_pos,
         ball_pos + pivot_up,
         0.0,
         leg_target_edit_bone,
     )
     _new_control_bone(
-        edit_bones, f"IK_Target_Control.{side}", foot_bone, "leg", ball_edit_bone
+        edit_bones, f"Leg_Foot_Ctrl_{side}", foot_bone, "leg", ball_edit_bone
     )
 
     if has_toe:
         _new_control_bone(
-            edit_bones, f"Toe_Control.{side}", toe_bone, "leg", leg_target_edit_bone
+            edit_bones, f"Leg_Ball_Ctrl_{side}", toe_bone, "leg", leg_target_edit_bone
         )
 
     pole = _calc_pole_pos(
@@ -957,7 +967,7 @@ def _build_leg_system(
     )
     _new_edit_bone(
         edit_bones,
-        f"Leg_Pole_Control.{side}",
+        f"Leg_Pole_Ctrl_{side}",
         pole,
         pole + mathutils.Vector((0.0, 0.05, 0.0)),
         0.0,
@@ -976,7 +986,7 @@ def _build_head_system(
     if system.get("neck") and system["neck"] in bone_data:
         neck_edit_bone = _new_control_bone(
             edit_bones,
-            "Neck_Control",
+            "Head_Neck_Ctrl",
             bone_data[system["neck"]],
             "head",
             parent_edit_bone,
@@ -984,7 +994,7 @@ def _build_head_system(
     if system["head"] in bone_data:
         _new_control_bone(
             edit_bones,
-            "Head_Control",
+            "Head_Ctrl",
             bone_data[system["head"]],
             "head",
             neck_edit_bone or parent_edit_bone,
@@ -1021,23 +1031,23 @@ def _followed_bones(system: SystemDict) -> list[tuple[str, str]]:
     pairs = []
     if system_type == "spine":
         vertebrae = system.get("vertebrae") or []
-        pairs = [("Chest_Control", vertebrae[-1] if vertebrae else None)]
+        pairs = [("Spine_Chest_Ctrl", vertebrae[-1] if vertebrae else None)]
     elif system_type == "arm":
         pairs = [
-            (f"Shoulder_Control.{side}", system.get("shoulder")),
-            (f"UpperArm_Control.{side}", system.get("upper_arm")),
-            (f"Forearm_Control.{side}", system.get("forearm")),
-            (f"Hand_Control.{side}", system.get("hand")),
+            (f"Arm_Shoulder_Ctrl_{side}", system.get("shoulder")),
+            (f"Arm_Upper_Ctrl_{side}", system.get("upper_arm")),
+            (f"Arm_Lower_Ctrl_{side}", system.get("forearm")),
+            (f"Arm_Hand_Ctrl_{side}", system.get("hand")),
         ]
     elif system_type == "leg":
         pairs = [
-            (f"IK_Target_Control.{side}", system.get("foot")),
-            (f"Toe_Control.{side}", system.get("toe")),
+            (f"Leg_Foot_Ctrl_{side}", system.get("foot")),
+            (f"Leg_Ball_Ctrl_{side}", system.get("toe")),
         ]
     elif system_type == "head":
         pairs = [
-            ("Neck_Control", system.get("neck")),
-            ("Head_Control", system.get("head")),
+            ("Head_Neck_Ctrl", system.get("neck")),
+            ("Head_Ctrl", system.get("head")),
         ]
     elif system_type == "finger":
         pairs = [
@@ -1053,7 +1063,7 @@ def _driven_deform_bones(systems: list[SystemDict]) -> dict[str, str]:
     for system in systems:
         if system["type"] == "spine":
             if system.get("pelvis"):
-                driven["Hips_Control"] = system["pelvis"]
+                driven["Spine_Hips_Ctrl"] = system["pelvis"]
         else:
             driven.update(_followed_bones(system))
     return driven
@@ -1069,7 +1079,7 @@ def build_control_bones(
     edit_bones = armature_data.edit_bones
     root_edit_bone = _new_edit_bone(
         edit_bones,
-        "World_Control",
+        ROOT_CONTROL,
         mathutils.Vector((0.0, 0.0, 0.0)),
         mathutils.Vector((0.0, 0.1, 0.0)),
         0.0,
@@ -1137,7 +1147,10 @@ def collect_hitbox_bone_names(skeleton: bpy.types.Object) -> list[str]:
 
 
 def hitbox_control_name(bone_name: str) -> str:
-    """Return the control bone name for a given hitbox deform bone."""
+    """Return the control bone name for a given hitbox deform bone, Ctrl before its side."""
+    match = re.match(r"^(.*?)([._][LRlr])$", bone_name)
+    if match:
+        return f"{match[1]}{CONTROL_SUFFIX}{match[2]}"
     return f"{bone_name}{CONTROL_SUFFIX}"
 
 
@@ -1145,9 +1158,9 @@ def build_hitbox_control_bones(
     armature_data: bpy.types.Armature,
     hitbox_bone_data: BoneDataDict,
 ) -> None:
-    """Create a Hitbox control bone for each hitbox bone, parented to World_Control."""
+    """Create a Hitbox control bone for each hitbox bone, parented to Root_Ctrl."""
     edit_bones = armature_data.edit_bones
-    world_edit_bone = edit_bones.get("World_Control")
+    world_edit_bone = edit_bones.get(ROOT_CONTROL)
     for bone_name, bone in hitbox_bone_data.items():
         _new_edit_bone(
             edit_bones,
@@ -1201,9 +1214,9 @@ def setup_hitbox_visibility_toggle(
     skeleton: bpy.types.Object,
     hitbox_bone_names: list[str],
 ) -> None:
-    """Expose a 'Show Hitbox Control' checkbox on World_Control and drive hitbox control visibility from it."""
+    """Expose a 'Show Hitbox Control' checkbox on Root_Ctrl and drive hitbox control visibility from it."""
     pose_bones = skeleton.pose.bones
-    world_control = pose_bones.get("World_Control")
+    world_control = pose_bones.get(ROOT_CONTROL)
     if world_control is None or not hitbox_bone_names:
         return
     world_control[HITBOX_TOGGLE_PROPERTY_NAME] = True
@@ -1211,7 +1224,7 @@ def setup_hitbox_visibility_toggle(
         description="Show hitbox control bones",
         default=True,
     )
-    data_path = f'pose.bones["World_Control"]["{HITBOX_TOGGLE_PROPERTY_NAME}"]'
+    data_path = f'pose.bones["{ROOT_CONTROL}"]["{HITBOX_TOGGLE_PROPERTY_NAME}"]'
     for bone_name in hitbox_bone_names:
         control_name = hitbox_control_name(bone_name)
         control_bone = skeleton.data.bones.get(control_name)
@@ -1239,15 +1252,15 @@ def _setup_spine_pose(
     """Pelvis, hips, and chest as purple circles."""
     pose_bones = skeleton.pose.bones
     pelvis_hips_shape = shapes.get("pelvis_hips") or shapes["circle"]
-    pelvis_name = "Pelvis_Control"
+    pelvis_name = "Spine_Pelvis_Ctrl"
     if pelvis_name in pose_bones:
         _assign_shape(pose_bones[pelvis_name], pelvis_hips_shape, (2.0, 2.0, 2.0))
         _bone_color(pose_bones[pelvis_name], dracula.PURPLE)
-    hips_name = "Hips_Control"
+    hips_name = "Spine_Hips_Ctrl"
     if hips_name in pose_bones:
         _assign_shape(pose_bones[hips_name], pelvis_hips_shape, (3.5, -3.5, 3.5))
         _bone_color(pose_bones[hips_name], dracula.PURPLE)
-    chest_name = "Chest_Control"
+    chest_name = "Spine_Chest_Ctrl"
     if chest_name in pose_bones:
         _assign_shape(pose_bones[chest_name], shapes["circle"], 1.6)
         _bone_color(pose_bones[chest_name], dracula.PURPLE)
@@ -1262,18 +1275,18 @@ def _setup_arm_pose(
     pose_bones = skeleton.pose.bones
     side = system["side"]
     color = _side_color(side)
-    shoulder_name = f"Shoulder_Control.{side}"
+    shoulder_name = f"Arm_Shoulder_Ctrl_{side}"
     if shoulder_name in pose_bones:
         _assign_shape(pose_bones[shoulder_name], shapes["circle"], 1.2)
         _bone_color(pose_bones[shoulder_name], color)
     for name in (
-        f"UpperArm_Control.{side}",
-        f"Hand_Control.{side}",
+        f"Arm_Upper_Ctrl_{side}",
+        f"Arm_Hand_Ctrl_{side}",
     ):
         if name in pose_bones:
             _assign_shape(pose_bones[name], shapes["circle"], 0.4)
             _bone_color(pose_bones[name], color)
-    forearm_name = f"Forearm_Control.{side}"
+    forearm_name = f"Arm_Lower_Ctrl_{side}"
     if forearm_name in pose_bones:
         _assign_shape(pose_bones[forearm_name], shapes["circle"], 0.3)
         _bone_color(pose_bones[forearm_name], color)
@@ -1289,25 +1302,25 @@ def _setup_leg_pose(
     side = system["side"]
     color = _side_color(side)
 
-    leg_target_name = f"Leg_Target_Control.{side}"
+    leg_target_name = f"Leg_IK_Ctrl_{side}"
     if leg_target_name in pose_bones:
         _assign_shape(pose_bones[leg_target_name], shapes["sphere"], 0.1)
         _bone_color(pose_bones[leg_target_name], color)
-    ball_name = f"Ball_Control.{side}"
+    ball_name = f"Leg_Roll_Ctrl_{side}"
     if ball_name in pose_bones:
         _assign_shape(pose_bones[ball_name], shapes["diamond"], 0.03)
         pose_bones[ball_name].custom_shape_translation = (0.0, 0.1, 0.0)
         _bone_color(pose_bones[ball_name], color)
-    toe_name = f"Toe_Control.{side}"
+    toe_name = f"Leg_Ball_Ctrl_{side}"
     if toe_name in pose_bones:
         _assign_shape(pose_bones[toe_name], shapes["sphere"], 0.06)
         _bone_color(pose_bones[toe_name], color)
-    leg_pole_name = f"Leg_Pole_Control.{side}"
+    leg_pole_name = f"Leg_Pole_Ctrl_{side}"
     if leg_pole_name in pose_bones:
         _assign_shape(pose_bones[leg_pole_name], shapes["sphere"], 0.04)
         _bone_color(pose_bones[leg_pole_name], color)
 
-    ik_target_name = f"IK_Target_Control.{side}"
+    ik_target_name = f"Leg_Foot_Ctrl_{side}"
     if ik_target_name in pose_bones:
         pose_bones[ik_target_name].bone.hide = True
 
@@ -1317,11 +1330,11 @@ def _setup_head_pose(
 ) -> None:
     """Neck and head as purple circles (central controls), head slightly larger."""
     pose_bones = skeleton.pose.bones
-    neck_name = "Neck_Control"
+    neck_name = "Head_Neck_Ctrl"
     if neck_name in pose_bones:
         _assign_shape(pose_bones[neck_name], shapes["circle"], 1.15)
         _bone_color(pose_bones[neck_name], dracula.PURPLE)
-    head_name = "Head_Control"
+    head_name = "Head_Ctrl"
     if head_name in pose_bones:
         _assign_shape(pose_bones[head_name], shapes["circle"], (0.6, 0.8, 0.8))
         _bone_color(pose_bones[head_name], dracula.PURPLE)
@@ -1352,7 +1365,7 @@ def setup_control_rig_pose(
     """Apply custom shapes, colors, and constraints to all control bones."""
     skeleton.data.pose_position = "POSE"
     pose_bones = skeleton.pose.bones
-    world_name = "World_Control"
+    world_name = ROOT_CONTROL
     if world_name in pose_bones:
         _assign_shape(
             pose_bones[world_name],
@@ -1498,29 +1511,29 @@ def _build_control_to_deform_map(systems: list[SystemDict]) -> dict[str, str]:
         if system_type == "spine":
             pelvis = system.get("pelvis")
             if pelvis:
-                mapping["Pelvis_Control"] = pelvis
-                mapping["Hips_Control"] = pelvis
+                mapping["Spine_Pelvis_Ctrl"] = pelvis
+                mapping["Spine_Hips_Ctrl"] = pelvis
             vertebrae = system.get("vertebrae") or []
             if vertebrae:
-                mapping["Chest_Control"] = vertebrae[-1]
+                mapping["Spine_Chest_Ctrl"] = vertebrae[-1]
         elif system_type == "arm":
             side = system["side"]
             if system.get("shoulder"):
-                mapping[f"Shoulder_Control.{side}"] = system["shoulder"]
-            mapping[f"UpperArm_Control.{side}"] = system["upper_arm"]
-            mapping[f"Forearm_Control.{side}"] = system["forearm"]
-            mapping[f"Hand_Control.{side}"] = system["hand"]
+                mapping[f"Arm_Shoulder_Ctrl_{side}"] = system["shoulder"]
+            mapping[f"Arm_Upper_Ctrl_{side}"] = system["upper_arm"]
+            mapping[f"Arm_Lower_Ctrl_{side}"] = system["forearm"]
+            mapping[f"Arm_Hand_Ctrl_{side}"] = system["hand"]
         elif system_type == "leg":
             side = system["side"]
-            mapping[f"Leg_Target_Control.{side}"] = system["foot"]
-            mapping[f"IK_Target_Control.{side}"] = system["foot"]
+            mapping[f"Leg_IK_Ctrl_{side}"] = system["foot"]
+            mapping[f"Leg_Foot_Ctrl_{side}"] = system["foot"]
             if system.get("toe"):
-                mapping[f"Ball_Control.{side}"] = system["toe"]
-                mapping[f"Toe_Control.{side}"] = system["toe"]
+                mapping[f"Leg_Roll_Ctrl_{side}"] = system["toe"]
+                mapping[f"Leg_Ball_Ctrl_{side}"] = system["toe"]
         elif system_type == "head":
             if system.get("neck"):
-                mapping["Neck_Control"] = system["neck"]
-            mapping["Head_Control"] = system["head"]
+                mapping["Head_Neck_Ctrl"] = system["neck"]
+            mapping["Head_Ctrl"] = system["head"]
         elif system_type == "finger":
             for i, bone_name in enumerate(system.get("chain") or []):
                 mapping[_finger_ctrl_name(system, i)] = bone_name
@@ -1592,7 +1605,7 @@ def _create_source_pole_bones(
     edit_bones = source.data.edit_bones
     for side, (pole_world, knee_bone_name) in computations.items():
         head_local = inverse @ pole_world
-        name = f"Retarget_Pole.{side}"
+        name = f"Retarget_Pole_{side}"
         edit_bone = edit_bones.new(name)
         edit_bone.head = head_local
         edit_bone.tail = head_local + mathutils.Vector((0.0, 0.0, 0.1))
@@ -1638,12 +1651,12 @@ def _create_retarget_bones(
         system_type = system.get("type")
         pelvis_name = system.get("pelvis")
         if system_type == "spine" and pelvis_name and pelvis_name in edit_bones:
-            hips_bone = target_bones.get("Hips_Control")
+            hips_bone = target_bones.get("Spine_Hips_Ctrl")
             if hips_bone is not None:
                 hips_frame = to_source @ hips_bone.matrix_local.to_3x3()
                 head = edit_bones[pelvis_name].head.copy()
                 add_helper(
-                    "Hips_Control",
+                    "Spine_Hips_Ctrl",
                     pelvis_name,
                     head,
                     head + hips_frame.col[1] * hips_bone.length,
@@ -1784,29 +1797,29 @@ def control_bindings(source_systems: list[SystemDict]) -> list[RetargetBinding]:
         side = system.get("side", "L")
         if system_type == "spine":
             bindings.append(
-                RetargetBinding("Hips_Control", system.get("pelvis"), location=True)
+                RetargetBinding("Spine_Hips_Ctrl", system.get("pelvis"), location=True)
             )
             vertebrae = system.get("vertebrae") or []
             if vertebrae:
-                bindings.append(RetargetBinding("Chest_Control", vertebrae[-1]))
+                bindings.append(RetargetBinding("Spine_Chest_Ctrl", vertebrae[-1]))
         elif system_type == "arm":
             bindings += [
-                RetargetBinding(f"Shoulder_Control.{side}", system.get("shoulder")),
-                RetargetBinding(f"UpperArm_Control.{side}", system.get("upper_arm")),
-                RetargetBinding(f"Forearm_Control.{side}", system.get("forearm")),
-                RetargetBinding(f"Hand_Control.{side}", system.get("hand")),
+                RetargetBinding(f"Arm_Shoulder_Ctrl_{side}", system.get("shoulder")),
+                RetargetBinding(f"Arm_Upper_Ctrl_{side}", system.get("upper_arm")),
+                RetargetBinding(f"Arm_Lower_Ctrl_{side}", system.get("forearm")),
+                RetargetBinding(f"Arm_Hand_Ctrl_{side}", system.get("hand")),
             ]
         elif system_type == "leg":
             bindings += [
                 RetargetBinding(
-                    f"IK_Target_Control.{side}", system.get("foot"), location=True
+                    f"Leg_Foot_Ctrl_{side}", system.get("foot"), location=True
                 ),
-                RetargetBinding(f"Toe_Control.{side}", system.get("toe")),
+                RetargetBinding(f"Leg_Ball_Ctrl_{side}", system.get("toe")),
             ]
         elif system_type == "head":
             bindings += [
-                RetargetBinding("Neck_Control", system.get("neck")),
-                RetargetBinding("Head_Control", system.get("head")),
+                RetargetBinding("Head_Neck_Ctrl", system.get("neck")),
+                RetargetBinding("Head_Ctrl", system.get("head")),
             ]
         elif system_type == "finger":
             bindings += [
@@ -1889,7 +1902,7 @@ def bind_to_source(
         pole_bones = _create_source_pole_bones(source, source_systems)
         bindings += [
             RetargetBinding(
-                f"Leg_Pole_Control.{side}", bone, location=True, rotation=False
+                f"Leg_Pole_Ctrl_{side}", bone, location=True, rotation=False
             )
             for side, bone in pole_bones.items()
         ]
@@ -1924,7 +1937,7 @@ def apply_adaptive_control_scales(
     For each control bone, finds the perpendicular bounding radius of the vertices
     weighted to its corresponding deform bone and uses that as the display scale.
     Bones with no weighted vertices fall back to five percent of the character's height.
-    The sign on each axis is preserved so that intentional flips (e.g. Hips_Control)
+    The sign on each axis is preserved so that intentional flips (e.g. Spine_Hips_Ctrl)
     are not overridden.
     """
     _POLE_CONTROL_SCALE = 0.05
@@ -1934,7 +1947,7 @@ def apply_adaptive_control_scales(
     fallback_scale = extents[2] * 0.05
     control_to_deform = _build_control_to_deform_map(systems)
     pole_names = {
-        f"Leg_Pole_Control.{system['side']}"
+        f"Leg_Pole_Ctrl_{system['side']}"
         for system in systems
         if system["type"] == "leg"
     }
@@ -1945,7 +1958,7 @@ def apply_adaptive_control_scales(
         shape_half_extent = compute_shape_perpendicular_half_extent(
             pose_bone.custom_shape
         )
-        if pose_bone.name == "World_Control":
+        if pose_bone.name == ROOT_CONTROL:
             world_scale = max(extents[0], extents[1]) / 2.0 * 1.30 / shape_half_extent
             pose_bone.custom_shape_scale_xyz = (
                 world_scale,
@@ -1968,7 +1981,7 @@ def apply_adaptive_control_scales(
             else None
         )
         scale = (radius if radius is not None else fallback_scale) / shape_half_extent
-        if pose_bone.name == "Hips_Control":
+        if pose_bone.name == "Spine_Hips_Ctrl":
             scale *= 0.9
         current = pose_bone.custom_shape_scale_xyz
         pose_bone.custom_shape_scale_xyz = (
@@ -2037,14 +2050,14 @@ def setup_spine_splineik(
 
     hook_hips = curve_obj.modifiers.new("Hook_Hips", "HOOK")
     hook_hips.object = skeleton
-    hook_hips.subtarget = "Hips_Control"
+    hook_hips.subtarget = "Spine_Hips_Ctrl"
     hook_hips.vertex_indices_set([0, 1, 2])
 
     point_count = len(curve_obj.data.splines[0].bezier_points)
     last_point_start = (point_count - 1) * 3
     hook_chest = curve_obj.modifiers.new("Hook_Chest", "HOOK")
     hook_chest.object = skeleton
-    hook_chest.subtarget = "Chest_Control"
+    hook_chest.subtarget = "Spine_Chest_Ctrl"
     hook_chest.vertex_indices_set(
         [last_point_start, last_point_start + 1, last_point_start + 2]
     )
@@ -2120,14 +2133,14 @@ def wire_deform_constraints(
                     constraint.xz_scale_mode = "NONE"
         elif system_type == "leg":
             side = system["side"]
-            pole_name = f"Leg_Pole_Control.{side}"
+            pole_name = f"Leg_Pole_Ctrl_{side}"
             lower_leg_pose_bone = pose_bones.get(system.get("lower_leg", ""))
             if lower_leg_pose_bone and pole_name in pose_bones:
                 ik_chain = [k for k in ("upper_leg", "lower_leg") if system.get(k)]
                 constraint = lower_leg_pose_bone.constraints.new("IK")
                 constraint.name = CONTROL_RIG_CONSTRAINT_NAME
                 constraint.target = armature
-                constraint.subtarget = f"IK_Target_Control.{side}"
+                constraint.subtarget = f"Leg_Foot_Ctrl_{side}"
                 constraint.pole_target = armature
                 constraint.pole_subtarget = pole_name
                 constraint.chain_count = len(ik_chain)
@@ -2168,7 +2181,7 @@ def remove_control_rig_containers(skeleton: bpy.types.Object) -> None:
 
 
 def remove_control_rig_bones(skeleton: bpy.types.Object) -> None:
-    """Remove all control bones (identified by the _Control suffix) and any constraints targeting them.
+    """Remove all control bones (identified by the _Ctrl suffix) and any constraints targeting them.
 
     The spine Spline IK constraint and its curve are removed too.
     Should be called in POSE mode. Internally switches to EDIT mode to delete bones,

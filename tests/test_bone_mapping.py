@@ -30,50 +30,61 @@ class TestParseBonePairs(unittest.TestCase):
     def test_valid_pairs_resolved(self):
         data = {
             "pairs": [
-                {"source": "Chest_Control", "target": "Torso_Control"},
-                {"source": "Pelvis_Control", "target": "Pelvis_Control"},
+                {"source": "Spine_Chest_Ctrl", "target": "Spine_Torso_Ctrl"},
+                {"source": "Spine_Pelvis_Ctrl", "target": "Spine_Pelvis_Ctrl"},
             ]
         }
         pairs = rigging._parse_bone_pairs(
             data,
-            ["Chest_Control", "Pelvis_Control"],
-            ["Torso_Control", "Pelvis_Control"],
+            ["Spine_Chest_Ctrl", "Spine_Pelvis_Ctrl"],
+            ["Spine_Torso_Ctrl", "Spine_Pelvis_Ctrl"],
         )
         self.assertEqual(
             pairs,
-            [("Chest_Control", "Torso_Control"), ("Pelvis_Control", "Pelvis_Control")],
+            [
+                ("Spine_Chest_Ctrl", "Spine_Torso_Ctrl"),
+                ("Spine_Pelvis_Ctrl", "Spine_Pelvis_Ctrl"),
+            ],
         )
 
     def test_case_insensitive_and_whitespace_resolution(self):
         """Names are resolved to the canonical casing from the input lists."""
-        data = {"pairs": [{"source": "  chest_control ", "target": "TORSO_CONTROL"}]}
-        pairs = rigging._parse_bone_pairs(data, ["Chest_Control"], ["Torso_Control"])
-        self.assertEqual(pairs, [("Chest_Control", "Torso_Control")])
+        data = {
+            "pairs": [{"source": "  spine_chest_ctrl ", "target": "SPINE_TORSO_CTRL"}]
+        }
+        pairs = rigging._parse_bone_pairs(
+            data, ["Spine_Chest_Ctrl"], ["Spine_Torso_Ctrl"]
+        )
+        self.assertEqual(pairs, [("Spine_Chest_Ctrl", "Spine_Torso_Ctrl")])
 
     def test_hallucinated_names_dropped(self):
         """Pairs referencing bones absent from the input lists are discarded."""
         data = {
             "pairs": [
-                {"source": "Chest_Control", "target": "MadeUp_Control"},
-                {"source": "Ghost_Control", "target": "Torso_Control"},
-                {"source": "Chest_Control", "target": "Torso_Control"},
+                {"source": "Spine_Chest_Ctrl", "target": "MadeUp_Ctrl"},
+                {"source": "Ghost_Ctrl", "target": "Spine_Torso_Ctrl"},
+                {"source": "Spine_Chest_Ctrl", "target": "Spine_Torso_Ctrl"},
             ]
         }
-        pairs = rigging._parse_bone_pairs(data, ["Chest_Control"], ["Torso_Control"])
-        self.assertEqual(pairs, [("Chest_Control", "Torso_Control")])
+        pairs = rigging._parse_bone_pairs(
+            data, ["Spine_Chest_Ctrl"], ["Spine_Torso_Ctrl"]
+        )
+        self.assertEqual(pairs, [("Spine_Chest_Ctrl", "Spine_Torso_Ctrl")])
 
     def test_malformed_entries_skipped(self):
         data = {
             "pairs": [
                 "not-a-dict",
-                {"source": "Chest_Control"},
-                {"target": "Torso_Control"},
-                {"source": 5, "target": "Torso_Control"},
-                {"source": "Chest_Control", "target": "Torso_Control"},
+                {"source": "Spine_Chest_Ctrl"},
+                {"target": "Spine_Torso_Ctrl"},
+                {"source": 5, "target": "Spine_Torso_Ctrl"},
+                {"source": "Spine_Chest_Ctrl", "target": "Spine_Torso_Ctrl"},
             ]
         }
-        pairs = rigging._parse_bone_pairs(data, ["Chest_Control"], ["Torso_Control"])
-        self.assertEqual(pairs, [("Chest_Control", "Torso_Control")])
+        pairs = rigging._parse_bone_pairs(
+            data, ["Spine_Chest_Ctrl"], ["Spine_Torso_Ctrl"]
+        )
+        self.assertEqual(pairs, [("Spine_Chest_Ctrl", "Spine_Torso_Ctrl")])
 
     def test_no_pairs_returns_none(self):
         self.assertIsNone(rigging._parse_bone_pairs({}, ["A"], ["B"]))
@@ -87,15 +98,15 @@ class TestMatchBones(unittest.TestCase):
         response = json.dumps(
             {
                 "pairs": [
-                    {"source": "Hand_Control.L", "target": "Hand_Control.L"},
+                    {"source": "Arm_Hand_Ctrl_L", "target": "Arm_Hand_Ctrl_L"},
                 ]
             }
         )
         with mock.patch.object(rigging.ollama, "chat", return_value=response):
             pairs, message, raw = rigging.match_bones(
-                ["Hand_Control.L"], ["Hand_Control.L"]
+                ["Arm_Hand_Ctrl_L"], ["Arm_Hand_Ctrl_L"]
             )
-        self.assertEqual(pairs, [("Hand_Control.L", "Hand_Control.L")])
+        self.assertEqual(pairs, [("Arm_Hand_Ctrl_L", "Arm_Hand_Ctrl_L")])
         self.assertIn("Matched 1 bone pairs", message)
         self.assertEqual(raw, response)
 
@@ -109,19 +120,19 @@ class TestMatchBones(unittest.TestCase):
             {
                 "pairs": [
                     {"source": "Root", "target": "Root"},
-                    {"source": "Hand_Control.L", "target": "Hand_Control.L"},
+                    {"source": "Arm_Hand_Ctrl_L", "target": "Arm_Hand_Ctrl_L"},
                 ]
             }
         )
         with mock.patch.object(rigging.ollama, "chat", return_value=response):
             pairs, _, _ = rigging.match_bones(
-                ["Root", "Hand_Control.L"], ["Root", "Hand_Control.L"]
+                ["Root", "Arm_Hand_Ctrl_L"], ["Root", "Arm_Hand_Ctrl_L"]
             )
-        self.assertEqual(pairs, [("Hand_Control.L", "Hand_Control.L")])
+        self.assertEqual(pairs, [("Arm_Hand_Ctrl_L", "Arm_Hand_Ctrl_L")])
 
     def test_unparseable_response_returns_none(self):
         with mock.patch.object(rigging.ollama, "chat", return_value="{}"):
-            pairs, message, _raw = rigging.match_bones(["A_Control"], ["A_Control"])
+            pairs, message, _raw = rigging.match_bones(["A_Ctrl"], ["A_Ctrl"])
         self.assertIsNone(pairs)
         self.assertIn("Could not parse", message)
 
@@ -129,7 +140,7 @@ class TestMatchBones(unittest.TestCase):
         with mock.patch.object(
             rigging.ollama, "chat", side_effect=_http_error(500, b"boom")
         ):
-            pairs, message, raw = rigging.match_bones(["A_Control"], ["A_Control"])
+            pairs, message, raw = rigging.match_bones(["A_Ctrl"], ["A_Ctrl"])
         self.assertIsNone(pairs)
         self.assertIn("Ollama HTTP 500", message)
         self.assertEqual(raw, "")
@@ -138,7 +149,7 @@ class TestMatchBones(unittest.TestCase):
         with mock.patch.object(
             rigging.ollama, "chat", side_effect=RuntimeError("offline")
         ):
-            pairs, message, _raw = rigging.match_bones(["A_Control"], ["A_Control"])
+            pairs, message, _raw = rigging.match_bones(["A_Ctrl"], ["A_Ctrl"])
         self.assertIsNone(pairs)
         self.assertIn("Ollama error", message)
         self.assertIn("offline", message)
@@ -594,14 +605,16 @@ class TestControlBindings(unittest.TestCase):
             binding.target_bone: binding
             for binding in rigging.control_bindings(SOURCE_SYSTEMS)
         }
-        self.assertEqual(bindings["Hips_Control"].source_bone, "Hips")
-        self.assertTrue(bindings["Hips_Control"].location)
-        self.assertEqual(bindings["Chest_Control"].source_bone, "Spine2")
-        self.assertEqual(bindings["UpperArm_Control.L"].source_bone, "LeftArm")
-        self.assertEqual(bindings["IK_Target_Control.R"].source_bone, "RightFoot")
-        self.assertTrue(bindings["IK_Target_Control.R"].location)
-        self.assertEqual(bindings["Index.001_Control.L"].source_bone, "LeftIndex1")
-        self.assertFalse(bindings["Head_Control"].location)
+        self.assertEqual(bindings["Spine_Hips_Ctrl"].source_bone, "Hips")
+        self.assertTrue(bindings["Spine_Hips_Ctrl"].location)
+        self.assertEqual(bindings["Spine_Chest_Ctrl"].source_bone, "Spine2")
+        self.assertEqual(bindings["Arm_Upper_Ctrl_L"].source_bone, "LeftArm")
+        self.assertEqual(bindings["Leg_Foot_Ctrl_R"].source_bone, "RightFoot")
+        self.assertTrue(bindings["Leg_Foot_Ctrl_R"].location)
+        self.assertEqual(
+            bindings["Arm_Hand_Finger1_Joint1_Ctrl_L"].source_bone, "LeftIndex1"
+        )
+        self.assertFalse(bindings["Head_Ctrl"].location)
 
 
 class TestRetargetBindings(unittest.TestCase):
@@ -613,9 +626,9 @@ class TestRetargetBindings(unittest.TestCase):
         return SimpleNamespace(data=SimpleNamespace(bones=bones))
 
     def test_control_rig_targets_controls(self):
-        target = self._armature("pelvis", "Hips_Control")
+        target = self._armature("pelvis", "Spine_Hips_Ctrl")
         bindings = rigging.retarget_bindings(target, SOURCE_SYSTEMS, None)
-        self.assertIn("Hips_Control", [binding.target_bone for binding in bindings])
+        self.assertIn("Spine_Hips_Ctrl", [binding.target_bone for binding in bindings])
 
     def test_plain_armature_targets_deform_bones(self):
         target = self._armature("pelvis")

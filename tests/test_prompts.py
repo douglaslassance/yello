@@ -115,27 +115,27 @@ def _classify_bones(
 @requires_ollama
 class TestMatchBones(unittest.TestCase):
     def test_exact_match_takes_priority_over_synonym(self):
-        """Pelvis_Control must map to itself even though Hips_Control is also present."""
-        source = ["Pelvis_Control", "Chest_Control"]
-        target = ["Pelvis_Control", "Hips_Control", "Torso_Control"]
+        """Spine_Pelvis_Ctrl must map to itself even though Spine_Hips_Ctrl is also present."""
+        source = ["Spine_Pelvis_Ctrl", "Spine_Chest_Ctrl"]
+        target = ["Spine_Pelvis_Ctrl", "Spine_Hips_Ctrl", "Spine_Torso_Ctrl"]
         mapping = _match_bones(source, target)
-        self.assertEqual(mapping.get("Pelvis_Control"), "Pelvis_Control")
+        self.assertEqual(mapping.get("Spine_Pelvis_Ctrl"), "Spine_Pelvis_Ctrl")
 
     def test_synonym_match_when_no_exact(self):
-        """Chest_Control must map to Torso_Control when Chest_Control is not in target."""
-        source = ["Chest_Control"]
-        target = ["Torso_Control", "Hips_Control"]
+        """Spine_Chest_Ctrl must map to Spine_Torso_Ctrl when Spine_Chest_Ctrl is not in target."""
+        source = ["Spine_Chest_Ctrl"]
+        target = ["Spine_Torso_Ctrl", "Spine_Hips_Ctrl"]
         mapping = _match_bones(source, target)
-        self.assertEqual(mapping.get("Chest_Control"), "Torso_Control")
+        self.assertEqual(mapping.get("Spine_Chest_Ctrl"), "Spine_Torso_Ctrl")
 
     def test_no_hallucinated_target_names(self):
         """Every target value must come from the target list."""
-        source = ["Chest_Control", "Pelvis_Control", "UpperArm_Control.L"]
+        source = ["Spine_Chest_Ctrl", "Spine_Pelvis_Ctrl", "Arm_Upper_Ctrl_L"]
         target = [
-            "Torso_Control",
-            "Hips_Control",
-            "Pelvis_Control",
-            "UpperArm_Control.L",
+            "Spine_Torso_Ctrl",
+            "Spine_Hips_Ctrl",
+            "Spine_Pelvis_Ctrl",
+            "Arm_Upper_Ctrl_L",
         ]
         target_set = set(target)
         mapping = _match_bones(source, target)
@@ -149,50 +149,50 @@ class TestMatchBones(unittest.TestCase):
     def test_full_rig_transfer(self):
         """Full control rig transfer: exact matches stay, Chest maps to Torso, Pelvis stays."""
         source = [
-            "Chest_Control",
-            "Pelvis_Control",
-            "Shoulder_Control.L",
-            "Shoulder_Control.R",
-            "UpperArm_Control.L",
-            "UpperArm_Control.R",
-            "Forearm_Control.L",
-            "Forearm_Control.R",
-            "Hand_Control.L",
-            "Hand_Control.R",
-            "Head_Control",
-            "Leg_Pole_Control.L",
-            "Leg_Pole_Control.R",
-            "Leg_Target_Control.L",
-            "Leg_Target_Control.R",
+            "Spine_Chest_Ctrl",
+            "Spine_Pelvis_Ctrl",
+            "Arm_Shoulder_Ctrl_L",
+            "Arm_Shoulder_Ctrl_R",
+            "Arm_Upper_Ctrl_L",
+            "Arm_Upper_Ctrl_R",
+            "Arm_Lower_Ctrl_L",
+            "Arm_Lower_Ctrl_R",
+            "Arm_Hand_Ctrl_L",
+            "Arm_Hand_Ctrl_R",
+            "Head_Ctrl",
+            "Leg_Pole_Ctrl_L",
+            "Leg_Pole_Ctrl_R",
+            "Leg_IK_Ctrl_L",
+            "Leg_IK_Ctrl_R",
         ]
         target = [
-            "Torso_Control",
-            "Pelvis_Control",
-            "Hips_Control",
-            "Shoulder_Control.L",
-            "Shoulder_Control.R",
-            "UpperArm_Control.L",
-            "UpperArm_Control.R",
-            "Forearm_Control.L",
-            "Forearm_Control.R",
-            "Hand_Control.L",
-            "Hand_Control.R",
-            "Head_Control",
-            "Neck_Control",
-            "Leg_Pole_Control.L",
-            "Leg_Pole_Control.R",
-            "Leg_Target_Control.L",
-            "Leg_Target_Control.R",
-            "IK_Target_Control.L",
-            "IK_Target_Control.R",
+            "Spine_Torso_Ctrl",
+            "Spine_Pelvis_Ctrl",
+            "Spine_Hips_Ctrl",
+            "Arm_Shoulder_Ctrl_L",
+            "Arm_Shoulder_Ctrl_R",
+            "Arm_Upper_Ctrl_L",
+            "Arm_Upper_Ctrl_R",
+            "Arm_Lower_Ctrl_L",
+            "Arm_Lower_Ctrl_R",
+            "Arm_Hand_Ctrl_L",
+            "Arm_Hand_Ctrl_R",
+            "Head_Ctrl",
+            "Head_Neck_Ctrl",
+            "Leg_Pole_Ctrl_L",
+            "Leg_Pole_Ctrl_R",
+            "Leg_IK_Ctrl_L",
+            "Leg_IK_Ctrl_R",
+            "Leg_Foot_Ctrl_L",
+            "Leg_Foot_Ctrl_R",
         ]
         target_set = set(target)
         mapping = _match_bones(source, target)
 
-        self.assertEqual(mapping.get("Chest_Control"), "Torso_Control")
-        self.assertEqual(mapping.get("Pelvis_Control"), "Pelvis_Control")
-        self.assertEqual(mapping.get("Leg_Target_Control.L"), "Leg_Target_Control.L")
-        self.assertEqual(mapping.get("Leg_Target_Control.R"), "Leg_Target_Control.R")
+        self.assertEqual(mapping.get("Spine_Chest_Ctrl"), "Spine_Torso_Ctrl")
+        self.assertEqual(mapping.get("Spine_Pelvis_Ctrl"), "Spine_Pelvis_Ctrl")
+        self.assertEqual(mapping.get("Leg_IK_Ctrl_L"), "Leg_IK_Ctrl_L")
+        self.assertEqual(mapping.get("Leg_IK_Ctrl_R"), "Leg_IK_Ctrl_R")
         for source_bone, target_bone in mapping.items():
             self.assertIn(
                 target_bone,
@@ -202,8 +202,8 @@ class TestMatchBones(unittest.TestCase):
 
     def test_twist_bones_ignored(self):
         """Twist bones must never appear in the output."""
-        source = ["UpperArm_Control.L", "UpperArm.Twist.001.L", "Forearm_Control.L"]
-        target = ["UpperArm_Control.L", "UpperArm.Twist.001.L", "Forearm_Control.L"]
+        source = ["Arm_Upper_Ctrl_L", "UpperArm.Twist.001.L", "Arm_Lower_Ctrl_L"]
+        target = ["Arm_Upper_Ctrl_L", "UpperArm.Twist.001.L", "Arm_Lower_Ctrl_L"]
         mapping = _match_bones(source, target)
         for source_bone in mapping:
             self.assertNotIn("Twist", source_bone)
