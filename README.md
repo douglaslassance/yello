@@ -17,6 +17,11 @@ The plugin introduces a couple automated event handlers for opening or saving fi
 
 ## Features
 
+### Shortcuts
+- **Ctrl Tab**: Toggle pose mode on the active armature, in any keymap, including Industry Compatible, which has no shortcut for it.
+
+Every shortcut Yello adds is listed in its add-on preferences, under Keymap, where it can be rebound or turned off.
+
 ### File
 - **Make Writable**: Perform a Gitalong make-writable on the current file.
 - **Open Containing Folder**: Open the folder containing the current file in the OS file browser.
