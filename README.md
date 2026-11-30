@@ -69,6 +69,8 @@ This creates a `.venv` with the development dependencies, which Visual Studio Co
 
 Run the `Blender: Start` Visual Studio Command to launch Blender with the debugger.
 
+When Yello runs from a git checkout, it reloads itself within a second of any change to its Python files, so Blender never needs a restart. A change that fails to load is printed to the console, and Yello tries again on the next change.
+
 To run the same checks as CI:
 
 ```bash
