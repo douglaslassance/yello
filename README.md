@@ -28,6 +28,7 @@ The plugin introduces a couple automated event handlers for opening or saving fi
 - **Export Meshes**: Export selected meshes to individual FBX files.
 
 ### Rigging
+- **Import Skeleton**: Import a glTF or GLB ready for Generate Control Rig. Bone shapes are skipped, bone lengths are fitted to their children, and the armature is left at rest. Two options in the file browser, both on by default: Apply Transforms applies the armature's transforms, such as Meshy's 0.01 scale, with its clips' translations scaled to match, and Keep Animations keeps the clips as actions instead of deleting them.
 - **Conform Bone Name**: Rename bones to use the `.L` / `.R` suffix convention, normalising any other suffix and its separator.
 - **Create Bone Aligned Object**: Create an empty aligned to the active bone in pose mode.
 - **Distribute Bones Evenly**: Straighten a chain and distribute bone lengths evenly.

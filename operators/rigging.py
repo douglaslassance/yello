@@ -3,9 +3,137 @@ import re
 
 import bpy
 import mathutils
+from bpy_extras.io_utils import ImportHelper
 
-from .. import misc, rigging
+from .. import animation, misc, rigging
 from ..contexts import CursorContext, ModeContext, SelectionContext
+
+UNIFORM_SCALE_TOLERANCE: float = 1e-4
+
+
+def _scale_location_keys(actions: list[bpy.types.Action], factor: float) -> None:
+    """Scale every location key by factor, since applying an armature's scale leaves its clips' translations in the old units."""
+    for action in actions:
+        fcurves = animation.get_action_fcurves(action)
+        for fcurve in fcurves or []:
+            path = fcurve.data_path
+            if not (path.startswith("pose.bones[") and path.endswith(".location")):
+                continue
+            for keyframe in fcurve.keyframe_points:
+                keyframe.co.y *= factor
+                keyframe.handle_left.y *= factor
+                keyframe.handle_right.y *= factor
+            fcurve.update()
+
+
+def _prepare_armature(
+    context: bpy.types.Context,
+    armature: bpy.types.Object,
+    actions: list[bpy.types.Action],
+    apply_transforms: bool,
+) -> int:
+    """Put the armature at rest, its transforms applied when asked and its bone lengths fitted, and return how many bones it fitted."""
+    if armature.animation_data:
+        armature.animation_data.action = None
+        for track in list(armature.animation_data.nla_tracks):
+            armature.animation_data.nla_tracks.remove(track)
+    for pose_bone in armature.pose.bones:
+        pose_bone.matrix_basis.identity()
+    if apply_transforms:
+        scale = armature.matrix_world.to_scale()
+        uniform = max(scale) - min(scale) < UNIFORM_SCALE_TOLERANCE
+        for obj in [armature] + misc.get_children(armature, recursive=True):
+            misc.apply_transforms(obj)
+        if uniform and abs(scale.x - 1.0) > UNIFORM_SCALE_TOLERANCE:
+            _scale_location_keys(actions, scale.x)
+    context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode="EDIT")
+    fitted = rigging.fit_bone_lengths(armature.data.edit_bones)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return fitted
+
+
+class ImportSkeletonOperator(bpy.types.Operator, ImportHelper):
+    """Import a glTF character's skeleton and meshes ready for Generate Control Rig."""
+
+    bl_idname = "object.import_skeleton"
+    bl_label = "Import Skeleton"
+    bl_description = (
+        "Import a glTF or GLB without bone shapes, with its bone lengths fitted and "
+        "the armature at rest, so Generate Control Rig can run right after"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".glb"
+    filter_glob: bpy.props.StringProperty(
+        default="*.glb;*.gltf",
+        options={"HIDDEN"},
+    )  # pyright: ignore [reportInvalidTypeForm]
+
+    apply_transforms: bpy.props.BoolProperty(
+        name="Apply Transforms",
+        description=(
+            "Apply the armature's transforms, such as Meshy's 0.01 scale, and scale "
+            "its clips' translations to match. Off keeps the file as it was written"
+        ),
+        default=True,
+    )  # pyright: ignore [reportInvalidTypeForm]
+
+    keep_animations: bpy.props.BoolProperty(
+        name="Keep Animations",
+        description=(
+            "Keep the file's clips as actions, with the armature left at rest. "
+            "Off deletes them, for a character you will animate from scratch"
+        ),
+        default=True,
+    )  # pyright: ignore [reportInvalidTypeForm]
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if context.object is not None and context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        objects_before = set(bpy.data.objects)
+        actions_before = set(bpy.data.actions)
+        bpy.ops.import_scene.gltf(filepath=self.filepath, disable_bone_shape=True)
+        imported = [obj for obj in bpy.data.objects if obj not in objects_before]
+        actions = [
+            action for action in bpy.data.actions if action not in actions_before
+        ]
+        armatures = [obj for obj in imported if obj.type == "ARMATURE"]
+        if not self.keep_animations:
+            for armature in armatures:
+                armature.animation_data_clear()
+            for action in actions:
+                bpy.data.actions.remove(action)
+            actions = []
+        for action in actions:
+            action.use_fake_user = True
+        fitted = sum(
+            _prepare_armature(context, armature, actions, self.apply_transforms)
+            for armature in armatures
+        )
+        if armatures:
+            misc.select_objects(armatures)
+        meshes = sum(obj.type == "MESH" for obj in imported)
+        self.report(
+            {"INFO"},
+            f"Imported {len(armatures)} armature(s), {meshes} mesh(es) and "
+            f"{len(actions)} action(s), and fitted {fitted} bone lengths.",
+        )
+        return {"FINISHED"}
+
+
+def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
+    """Snap the bone's roll to the nearest 90° increment closest to zero."""
+    roll = bone.roll
+    if roll == 0:
+        return
+    sign = 1 if roll < 0 else -1
+    while True:
+        new_roll = roll + math.pi / 2.0 * sign
+        if abs(roll) < abs(new_roll):
+            break
+        roll = new_roll
+    bone.roll = roll
 
 
 def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
