@@ -1671,6 +1671,29 @@ def _create_retarget_bones(
     return helpers
 
 
+def visibility_bones(
+    context: bpy.types.Context,
+    matches: Callable[[bpy.types.Bone | bpy.types.EditBone], bool],
+) -> list[bpy.types.EditBone | bpy.types.PoseBone]:
+    """Return the matching bones whose hide flag a visibility toggle flips, edit bones in edit mode and pose bones otherwise."""
+    armature = context.object
+    if context.mode == "EDIT_ARMATURE":
+        return [bone for bone in armature.data.edit_bones if matches(bone)]
+    return [pose_bone for pose_bone in armature.pose.bones if matches(pose_bone.bone)]
+
+
+def deformers_shown(context: bpy.types.Context) -> bool:
+    """Return whether the active armature's deforming bones are shown, judged by the first one."""
+    bones = visibility_bones(context, lambda bone: bone.use_deform)
+    return bool(bones) and not bones[0].hide
+
+
+def controls_shown(context: bpy.types.Context) -> bool:
+    """Return whether the active armature's control rig controls are shown, judged by the first one."""
+    bones = visibility_bones(context, lambda bone: CONTROL_SUFFIX in bone.name)
+    return bool(bones) and not bones[0].hide
+
+
 def has_control_rig(armature: bpy.types.Object) -> bool:
     """Return whether the armature carries Yello control bones."""
     return any(CONTROL_SUFFIX in bone.name for bone in armature.data.bones)

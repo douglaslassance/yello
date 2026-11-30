@@ -19,7 +19,9 @@ class SmoothNormalsOperator(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        return bool(context.mode == "OBJECT" and context.selected_objects)
+        return context.mode == "OBJECT" and any(
+            obj.type == "MESH" for obj in context.selected_objects
+        )
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         if self._ratio_key in bpy.context.scene.world:
@@ -66,7 +68,9 @@ class ResetNormalsOperator(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        return bool(context.mode == "OBJECT" and context.selected_objects)
+        return context.mode == "OBJECT" and any(
+            obj.type == "MESH" for obj in context.selected_objects
+        )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         with SelectionContext() as selection_context:

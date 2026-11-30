@@ -1,5 +1,6 @@
 import math
 import re
+from collections.abc import Callable
 
 import bpy
 import mathutils
@@ -136,20 +137,6 @@ def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
     bone.roll = roll
 
 
-def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
-    """Snap the bone's roll to the nearest 90° increment closest to zero."""
-    roll = bone.roll
-    if roll == 0:
-        return
-    sign = 1 if roll < 0 else -1
-    while True:
-        new_roll = roll + math.pi / 2.0 * sign
-        if abs(roll) < abs(new_roll):
-            break
-        roll = new_roll
-    bone.roll = roll
-
-
 _SIDE_PATTERNS: list[re.Pattern] = [
     re.compile(r"^(?P<side>Left|Right)[_\-\.]?(?P<base>.+)$", re.IGNORECASE),
     re.compile(r"^(?P<base>.+?)[_\-\.]?(?P<side>Left|Right)$", re.IGNORECASE),
@@ -178,44 +165,93 @@ def _conform_bone_side_name(name: str) -> str | None:
     return None
 
 
+SHOW_MODES: set[str] = {"OBJECT", "POSE", "EDIT_ARMATURE"}
+
+
+def _toggle_bone_visibility(
+    context: bpy.types.Context,
+    matches: Callable[[bpy.types.Bone | bpy.types.EditBone], bool],
+) -> bool:
+    """Hide or show every matching bone together, following the first one, and return whether any matched."""
+    bones = rigging.visibility_bones(context, matches)
+    if not bones:
+        return False
+    should_hide = not bones[0].hide
+    for bone in bones:
+        bone.hide = should_hide
+    return True
+
+
 class ToggleDeformerVisibilityOperator(bpy.types.Operator):
     """Toggle the visibility of all deforming bones uniformly based on the first one."""
 
     bl_idname = "armature.toggle_deformer_visibility"
-    bl_label = "Toggle Deformer Visibility"
-    bl_description = "Toggle and unify the visibility of all deforming bones based on the state of the first one"
+    bl_label = "Show Deformers"
+    bl_description = (
+        "Show or hide all deforming bones together, based on the state of the first one"
+    )
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
-        if obj is None or obj.type != "ARMATURE":
+        if obj is None or obj.type != "ARMATURE" or not obj.select_get():
             return False
-        return context.mode in {"POSE", "EDIT_ARMATURE"}
+        return context.mode in SHOW_MODES
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        armature = context.object
-        if context.mode == "EDIT_ARMATURE":
-            deforming_bones = [
-                bone for bone in armature.data.edit_bones if bone.use_deform
-            ]
-            if not deforming_bones:
-                self.report({"WARNING"}, "No deforming bones found.")
-                return {"CANCELLED"}
-            should_hide = not deforming_bones[0].hide
-            for bone in deforming_bones:
-                bone.hide = should_hide
-        else:
-            deforming_pose_bones = [
-                pose_bone
-                for pose_bone in armature.pose.bones
-                if pose_bone.bone.use_deform
-            ]
-            if not deforming_pose_bones:
-                self.report({"WARNING"}, "No deforming bones found.")
-                return {"CANCELLED"}
-            should_hide = not deforming_pose_bones[0].hide
-            for pose_bone in deforming_pose_bones:
-                pose_bone.hide = should_hide
+        if not _toggle_bone_visibility(context, lambda bone: bone.use_deform):
+            self.report({"WARNING"}, "No deforming bones found.")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class ToggleInFrontOperator(bpy.types.Operator):
+    """Toggle drawing the selected armatures in front of other objects, following the active one."""
+
+    bl_idname = "armature.toggle_in_front"
+    bl_label = "Show In Front"
+    bl_description = "Draw the selected armatures in front of other objects or not, based on the state of the active one"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        obj = context.object
+        return (
+            obj is not None
+            and obj.type == "ARMATURE"
+            and obj.select_get()
+            and context.mode in SHOW_MODES
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        armatures = {
+            obj for obj in context.selected_objects if obj.type == "ARMATURE"
+        } | {context.object}
+        show_in_front = not context.object.show_in_front
+        for armature in armatures:
+            armature.show_in_front = show_in_front
+        return {"FINISHED"}
+
+
+class ToggleControlRigVisibilityOperator(bpy.types.Operator):
+    """Toggle the visibility of all control rig controls uniformly based on the first one."""
+
+    bl_idname = "armature.toggle_control_rig_visibility"
+    bl_label = "Show Control Rig"
+    bl_description = "Show or hide all control rig controls together, based on the state of the first one"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        obj = context.object
+        if obj is None or obj.type != "ARMATURE" or not obj.select_get():
+            return False
+        return context.mode in SHOW_MODES and rigging.has_control_rig(obj)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if not _toggle_bone_visibility(
+            context, lambda bone: rigging.CONTROL_SUFFIX in bone.name
+        ):
+            self.report({"WARNING"}, "No control rig controls found.")
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -544,7 +580,12 @@ class BuildControlRigOperator(bpy.types.Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
-        return obj is not None and obj.type == "ARMATURE" and obj.mode == "OBJECT"
+        return (
+            obj is not None
+            and obj.type == "ARMATURE"
+            and obj.select_get()
+            and obj.mode == "OBJECT"
+        )
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         return context.window_manager.invoke_props_dialog(self, width=360)
@@ -701,7 +742,13 @@ class RemoveControlRigOperator(bpy.types.Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
-        return obj is not None and obj.type == "ARMATURE" and obj.mode == "OBJECT"
+        return (
+            obj is not None
+            and obj.type == "ARMATURE"
+            and obj.select_get()
+            and obj.mode == "OBJECT"
+            and rigging.has_control_rig(obj)
+        )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         skeleton = context.object
