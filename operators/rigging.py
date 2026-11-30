@@ -1,5 +1,4 @@
 import math
-import re
 from collections.abc import Callable
 
 import bpy
@@ -135,34 +134,6 @@ def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
             break
         roll = new_roll
     bone.roll = roll
-
-
-_SIDE_PATTERNS: list[re.Pattern] = [
-    re.compile(r"^(?P<side>Left|Right)[_\-\.]?(?P<base>.+)$", re.IGNORECASE),
-    re.compile(r"^(?P<base>.+?)[_\-\.]?(?P<side>Left|Right)$", re.IGNORECASE),
-    re.compile(r"^(?P<side>[LR])[_\-\.](?P<base>.+)$", re.IGNORECASE),
-    re.compile(r"^(?P<base>.+)[_\-\.](?P<side>[LR])$", re.IGNORECASE),
-]
-
-
-def _conform_bone_side_name(name: str) -> str | None:
-    """Return the bone name normalized to the .L / .R suffix convention.
-
-    Detects any Left/Right/L/R token at the start or end of the name,
-    strips it along with any adjoining separator (_, -, or .), and appends
-    the canonical .L or .R suffix. Returns None if no side token is found
-    or if the name already ends with .L or .R.
-    """
-    if name.endswith((".L", ".R")):
-        return None
-    for pattern in _SIDE_PATTERNS:
-        match = pattern.fullmatch(name)
-        if match:
-            side_token = match.group("side").upper()
-            base = match.group("base")
-            suffix = "L" if side_token in ("L", "LEFT") else "R"
-            return f"{base}.{suffix}"
-    return None
 
 
 SHOW_MODES: set[str] = {"OBJECT", "POSE", "EDIT_ARMATURE"}
@@ -766,30 +737,6 @@ class RemoveControlRigOperator(bpy.types.Operator):
         if rigging.SYSTEMS_PROPERTY_NAME in skeleton.data:
             del skeleton.data[rigging.SYSTEMS_PROPERTY_NAME]
         self.report({"INFO"}, f"Removed {len(control_bone_names)} control rig bones.")
-        return {"FINISHED"}
-
-
-class ConformBoneSideNamesOperator(bpy.types.Operator):
-    bl_idname = "armature.conform_bone_side_names"
-    bl_label = "Conform Bone Name"
-    bl_description = (
-        "Rename bones to use the .L / .R suffix convention, stripping any "
-        "Left/Right/L/R prefix or suffix and its separator (_, -, or .)."
-    )
-
-    @classmethod
-    def poll(cls, context: bpy.types.Context) -> bool:
-        obj = context.object
-        return obj is not None and obj.type == "ARMATURE" and obj.mode == "EDIT"
-
-    def execute(self, context: bpy.types.Context) -> set[str]:
-        renamed = 0
-        for bone in context.object.data.edit_bones:
-            new_name = _conform_bone_side_name(bone.name)
-            if new_name is not None:
-                bone.name = new_name
-                renamed += 1
-        self.report({"INFO"}, f"Renamed {renamed} bone(s).")
         return {"FINISHED"}
 
 

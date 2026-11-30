@@ -32,7 +32,6 @@ The plugin introduces a couple automated event handlers for opening or saving fi
 - **Show Deformers**: Show or hide all deforming bones together, in object, pose or edit mode. On the Show row with the two below, each button pressed while what it shows is on.
 - **Show Control Rig**: Show or hide all control rig controls together, in object, pose or edit mode.
 - **Show In Front**: Draw the selected armatures in front of other objects, or stop, in object, pose or edit mode.
-- **Conform Bone Name**: Rename bones to use the `.L` / `.R` suffix convention, normalising any other suffix and its separator.
 - **Create Bone Aligned Object**: Create an empty aligned to the active bone in pose mode.
 - **Distribute Bones Evenly**: Straighten a chain and distribute bone lengths evenly.
 - **Align Bones**: Align a bone chain to the plane formed by its first and last bone.
