@@ -5,7 +5,7 @@ import bpy
 import mathutils
 from bpy_extras.io_utils import ImportHelper
 
-from .. import animation, misc, rigging
+from .. import animation, control_shapes, misc, rigging
 from ..contexts import CursorContext, ModeContext, SelectionContext
 
 UNIFORM_SCALE_TOLERANCE: float = 1e-4
@@ -219,7 +219,7 @@ class ToggleControlRigVisibilityOperator(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         if not _toggle_bone_visibility(
-            context, lambda bone: rigging.CONTROL_SUFFIX in bone.name
+            context, lambda bone: rigging.shown_with_controls(bone.name)
         ):
             self.report({"WARNING"}, "No control rig controls found.")
             return {"CANCELLED"}
@@ -638,32 +638,7 @@ class BuildControlRigOperator(bpy.types.Operator):
         bpy.ops.object.mode_set(mode="OBJECT")
 
         prefix = skeleton.name
-        shapes = {
-            "circle": rigging.get_or_create_shape(
-                f"{prefix}_Circle_Shape", rigging.create_circle_shape
-            ),
-            "box": rigging.get_or_create_shape(
-                f"{prefix}_Box_Shape", rigging.create_box_shape
-            ),
-            "diamond": rigging.get_or_create_shape(
-                f"{prefix}_Diamond_Shape", rigging.create_diamond_shape
-            ),
-            "sphere": rigging.get_or_create_shape(
-                f"{prefix}_Sphere_Shape", rigging.create_sphere_shape
-            ),
-            "square": rigging.get_or_create_shape(
-                f"{prefix}_Square_Shape", rigging.create_square_shape
-            ),
-            "master": rigging.get_or_load_shape(
-                "base_controller.034", f"{prefix}_Master_Shape"
-            ),
-            "pelvis_hips": rigging.get_or_load_shape(
-                "other_controller.003", f"{prefix}_Pelvis_Shape"
-            ),
-            "hitbox": rigging.get_or_load_shape(
-                "other_controller.002", f"{prefix}_Hitbox_Shape"
-            ),
-        }
+        shapes = control_shapes.create_control_shapes(prefix)
         shapes_container = rigging.get_or_create_control_rig_container(
             skeleton, "Shapes"
         )
@@ -726,7 +701,7 @@ class RemoveControlRigOperator(bpy.types.Operator):
         control_bone_names = [
             b.name
             for b in skeleton.data.bones
-            if rigging.CONTROL_SUFFIX in b.name or rigging.MECHANISM_SUFFIX in b.name
+            if rigging.shown_with_controls(b.name) or rigging.MECHANISM_SUFFIX in b.name
         ]
         if not control_bone_names:
             self.report({"WARNING"}, "No control rig bones found.")

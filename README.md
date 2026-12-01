@@ -45,7 +45,7 @@ Every shortcut Yello adds is listed in its add-on preferences, under Keymap, whe
 - **Generate Twist Bones**: Generate twist bone chains parented to the selected bones.
 - **Generate Blend Bone**: Generate a blend bone that interpolates between two bones.
 - **Transfer Weights**: Transfer vertex weights from one mesh to another.
-- **Generate Control Rig**: Use Ollama to classify bones by anatomical role and generate a full control rig with IK legs, spline-IK spine, and FK arms/fingers. Control shapes are scaled adaptively from the character's skinned geometry.
+- **Generate Control Rig**: Use Ollama to classify bones by anatomical role and generate a full control rig with IK legs, spline-IK spine, and FK arms/fingers. Control shapes are fitted to the character's skin, with rings around the limbs, arcs wrapped front to back over the shoulders, two rounded triangles arched around the front and back of the chest, flatter loops around the pelvis pivot, headphones of two circles joined by an arc over the head, around the back of the neck, behind each ankle and around each toe, a lollipop for each foot roll, and solid balls for the knee swivels, each joined to its knee by a line.
 - **Remove Control Rig**: Remove all control bones and their constraints from the armature.
 
 ### Animation

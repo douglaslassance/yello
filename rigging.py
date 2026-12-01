@@ -4,19 +4,20 @@ import math
 import re
 import urllib.error
 from collections.abc import Callable
+from enum import Enum
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import bmesh
 import bpy
 import mathutils
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
 from . import dracula, ollama
+from .control_shapes import ARC_SHAPE_SWEEP, CHEST_SHAPE_SWEEP, HEADPHONE_SHAPE_SWEEP
 
 _PROMPTS_DIR: Path = Path(__file__).parent / "prompts"
-_ASSETS_DIR: Path = Path(__file__).parent / "assets"
 
 SystemDict = dict[str, Any]
 BoneDataDict = dict[str, dict[str, Any]]
@@ -239,6 +240,9 @@ def _parse_systems(
 
 CONTROL_SUFFIX: str = "_Ctrl"
 MECHANISM_SUFFIX: str = "_Mch"
+GUIDE_SUFFIX: str = (
+    "_Guide"  # unselectable bones that only draw, shown and hidden with the controls
+)
 ROOT_CONTROL: str = "Root_Ctrl"
 FINGER_WORDS: dict[str, str] = {
     "thumb": "Thumb",
@@ -471,48 +475,6 @@ def extract_bone_names(systems: list[SystemDict]) -> set[str]:
     return names
 
 
-def get_or_create_shape(
-    name: str, create_fn: Callable[[str], bpy.types.Object]
-) -> bpy.types.Object:
-    """Return or create a mesh object to use as a custom bone shape.
-
-    Any existing object of a different type (e.g. a stale Grease Pencil object
-    from a previous build) is removed and recreated as a mesh.
-    The caller is responsible for parenting the shape to the control rig armature.
-    """
-    obj = bpy.data.objects.get(name)
-    if obj is not None:
-        if obj.type == "MESH":
-            return obj
-        bpy.data.objects.remove(obj, do_unlink=True)
-    return create_fn(name)
-
-
-def get_or_load_shape(
-    blend_name: str, display_name: str | None = None
-) -> bpy.types.Object | None:
-    """Return or import a named mesh object from the bundled shapes.blend file.
-
-    blend_name is the name of the object inside shapes.blend. If display_name is
-    given the loaded object is renamed to it on first import, and subsequent calls
-    look up by display_name. Returns None if the object cannot be found.
-    """
-    name = display_name or blend_name
-    obj = bpy.data.objects.get(name)
-    if obj is not None:
-        if obj.type == "MESH":
-            return obj
-        bpy.data.objects.remove(obj, do_unlink=True)
-    blend_path = _ASSETS_DIR / "shapes.blend"
-    with bpy.data.libraries.load(str(blend_path), link=False) as (data_from, data_to):
-        if blend_name in data_from.objects:
-            data_to.objects = [blend_name]
-    loaded = data_to.objects[0] if data_to.objects else None
-    if loaded and display_name:
-        loaded.name = display_name
-    return loaded
-
-
 def get_or_create_control_rig_container(
     skeleton: bpy.types.Object, role: str
 ) -> bpy.types.Object:
@@ -537,143 +499,6 @@ def parent_to_control_rig(obj: bpy.types.Object, container: bpy.types.Object) ->
             col.objects.link(obj)
     obj.parent = container
     obj.hide_viewport = True
-
-
-def _wire_shape(
-    name: str, strokes: list[tuple[list[tuple[float, float, float]], bool]]
-) -> bpy.types.Object:
-    """Create a mesh bone-shape object built from wire edges.
-
-    strokes: list of (points_list, cyclic) tuples where points_list is a
-             sequence of (x, y, z) tuples and cyclic closes the loop.
-    """
-    mesh_builder = bmesh.new()
-    for points, cyclic in strokes:
-        verts = [mesh_builder.verts.new(coord) for coord in points]
-        for i in range(len(verts) - 1):
-            mesh_builder.edges.new((verts[i], verts[i + 1]))
-        if cyclic and len(verts) > 1:
-            mesh_builder.edges.new((verts[-1], verts[0]))
-    mesh = bpy.data.meshes.new(name)
-    mesh_builder.to_mesh(mesh)
-    mesh_builder.free()
-    return bpy.data.objects.new(name, mesh)
-
-
-def create_circle_shape(name: str) -> bpy.types.Object:
-    segment_count = 16
-    points = [
-        (
-            math.cos(2 * math.pi * i / segment_count),
-            0.0,
-            math.sin(2 * math.pi * i / segment_count),
-        )
-        for i in range(segment_count)
-    ]
-    return _wire_shape(name, [(points, True)])
-
-
-def create_box_shape(name: str) -> bpy.types.Object:
-    half_size = 0.5
-    coordinates = [
-        (-half_size, -half_size, -half_size),
-        (half_size, -half_size, -half_size),
-        (half_size, half_size, -half_size),
-        (-half_size, half_size, -half_size),
-        (-half_size, -half_size, half_size),
-        (half_size, -half_size, half_size),
-        (half_size, half_size, half_size),
-        (-half_size, half_size, half_size),
-    ]
-    edges = [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ]
-    return _wire_shape(
-        name, [([coordinates[a], coordinates[b]], False) for a, b in edges]
-    )
-
-
-def create_diamond_shape(name: str) -> bpy.types.Object:
-    half_size = 0.5
-    coordinates = [
-        (0, half_size, 0),
-        (half_size, 0, 0),
-        (0, -half_size, 0),
-        (-half_size, 0, 0),
-        (0, 0, half_size),
-        (0, 0, -half_size),
-    ]
-    edges = [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (0, 4),
-        (4, 2),
-        (2, 5),
-        (5, 0),
-        (1, 4),
-        (1, 5),
-        (3, 4),
-        (3, 5),
-    ]
-    return _wire_shape(
-        name, [([coordinates[a], coordinates[b]], False) for a, b in edges]
-    )
-
-
-def create_sphere_shape(name: str) -> bpy.types.Object:
-    """Unit sphere approximated by three orthogonal circles."""
-    segment_count = 16
-    xy = [
-        (
-            math.cos(2 * math.pi * i / segment_count),
-            math.sin(2 * math.pi * i / segment_count),
-            0.0,
-        )
-        for i in range(segment_count)
-    ]
-    xz = [
-        (
-            math.cos(2 * math.pi * i / segment_count),
-            0.0,
-            math.sin(2 * math.pi * i / segment_count),
-        )
-        for i in range(segment_count)
-    ]
-    yz = [
-        (
-            0.0,
-            math.cos(2 * math.pi * i / segment_count),
-            math.sin(2 * math.pi * i / segment_count),
-        )
-        for i in range(segment_count)
-    ]
-    return _wire_shape(name, [(xy, True), (xz, True), (yz, True)])
-
-
-def create_square_shape(name: str) -> bpy.types.Object:
-    """Unit square with crosshairs in the XZ plane."""
-    points = [(-1, 0, 1), (1, 0, 1), (1, 0, -1), (-1, 0, -1)]
-    return _wire_shape(
-        name,
-        [
-            (points, True),
-            ([(-1, 0, 0), (1, 0, 0)], False),
-            ([(0, 0, -1), (0, 0, 1)], False),
-        ],
-    )
 
 
 def _calc_pole_pos(
@@ -744,6 +569,16 @@ def _new_control_bone(
     )
     edit_bone.align_roll(mathutils.Vector(CONTROL_ROLL_REFERENCES[system_type]))
     return edit_bone
+
+
+def shown_with_controls(bone_name: str) -> bool:
+    """Return whether a bone is shown and hidden along with the control rig's controls."""
+    return CONTROL_SUFFIX in bone_name or GUIDE_SUFFIX in bone_name
+
+
+def pole_guide_name(side: str) -> str:
+    """Return the name of the bone drawing a line from a knee to its pole control."""
+    return f"Leg_Pole{GUIDE_SUFFIX}_{side}"
 
 
 def mechanism_name(control_name: str) -> str:
@@ -965,11 +800,28 @@ def _build_leg_system(
     pole = _calc_pole_pos(
         upper_leg_bone["head"], upper_leg_bone["tail"], lower_leg_bone["tail"]
     )
+    pole_name = f"Leg_Pole_Ctrl_{side}"
+    pole_parent = _new_edit_bone(
+        edit_bones,
+        mechanism_name(pole_name),
+        pole,
+        pole + mathutils.Vector((0.0, 0.01, 0.0)),
+        0.0,
+        root_edit_bone,
+    )
     _new_edit_bone(
         edit_bones,
-        f"Leg_Pole_Ctrl_{side}",
+        pole_name,
         pole,
         pole + mathutils.Vector((0.0, 0.05, 0.0)),
+        0.0,
+        pole_parent,
+    )
+    _new_edit_bone(
+        edit_bones,
+        pole_guide_name(side),
+        lower_leg_bone["head"],
+        pole,
         0.0,
         root_edit_bone,
     )
@@ -1262,7 +1114,9 @@ def _setup_spine_pose(
         _bone_color(pose_bones[hips_name], dracula.PURPLE)
     chest_name = "Spine_Chest_Ctrl"
     if chest_name in pose_bones:
-        _assign_shape(pose_bones[chest_name], shapes["circle"], 1.6)
+        _assign_shape(
+            pose_bones[chest_name], shapes.get("chest") or shapes["circle"], 1.6
+        )
         _bone_color(pose_bones[chest_name], dracula.PURPLE)
 
 
@@ -1277,7 +1131,9 @@ def _setup_arm_pose(
     color = _side_color(side)
     shoulder_name = f"Arm_Shoulder_Ctrl_{side}"
     if shoulder_name in pose_bones:
-        _assign_shape(pose_bones[shoulder_name], shapes["circle"], 1.2)
+        _assign_shape(
+            pose_bones[shoulder_name], shapes.get("arc") or shapes["circle"], 1.2
+        )
         _bone_color(pose_bones[shoulder_name], color)
     for name in (
         f"Arm_Upper_Ctrl_{side}",
@@ -1304,21 +1160,52 @@ def _setup_leg_pose(
 
     leg_target_name = f"Leg_IK_Ctrl_{side}"
     if leg_target_name in pose_bones:
-        _assign_shape(pose_bones[leg_target_name], shapes["sphere"], 0.1)
+        _assign_shape(
+            pose_bones[leg_target_name],
+            shapes.get("headphone") or shapes["sphere"],
+            0.1,
+        )
         _bone_color(pose_bones[leg_target_name], color)
     ball_name = f"Leg_Roll_Ctrl_{side}"
     if ball_name in pose_bones:
-        _assign_shape(pose_bones[ball_name], shapes["diamond"], 0.03)
-        pose_bones[ball_name].custom_shape_translation = (0.0, 0.1, 0.0)
+        lollipop = shapes.get("lollipop")
+        if lollipop is not None:
+            _assign_shape(pose_bones[ball_name], lollipop, 0.1)
+        else:
+            _assign_shape(pose_bones[ball_name], shapes["diamond"], 0.03)
+            pose_bones[ball_name].custom_shape_translation = (0.0, 0.1, 0.0)
         _bone_color(pose_bones[ball_name], color)
     toe_name = f"Leg_Ball_Ctrl_{side}"
     if toe_name in pose_bones:
-        _assign_shape(pose_bones[toe_name], shapes["sphere"], 0.06)
+        _assign_shape(
+            pose_bones[toe_name], shapes.get("headphone") or shapes["sphere"], 0.06
+        )
         _bone_color(pose_bones[toe_name], color)
     leg_pole_name = f"Leg_Pole_Ctrl_{side}"
     if leg_pole_name in pose_bones:
-        _assign_shape(pose_bones[leg_pole_name], shapes["sphere"], 0.04)
+        _assign_shape(
+            pose_bones[leg_pole_name], shapes.get("ball") or shapes["sphere"], 0.04
+        )
+        pose_bones[leg_pole_name].bone.show_wire = False
         _bone_color(pose_bones[leg_pole_name], color)
+    guide_name = pole_guide_name(side)
+    line = shapes.get("line")
+    if guide_name in pose_bones and line is not None and system.get("lower_leg"):
+        guide = pose_bones[guide_name]
+        guide.custom_shape = line
+        guide.use_custom_shape_bone_size = True
+        guide.custom_shape_wire_width = 1.0
+        guide.bone.hide_select = True
+        _bone_color(guide, color)
+        knee = guide.constraints.new("COPY_LOCATION")
+        knee.name = CONTROL_RIG_CONSTRAINT_NAME
+        knee.target = skeleton
+        knee.subtarget = system["lower_leg"]
+        reach = guide.constraints.new("STRETCH_TO")
+        reach.name = f"{CONTROL_RIG_CONSTRAINT_NAME} Pole"
+        reach.target = skeleton
+        reach.subtarget = leg_pole_name
+        reach.volume = "NO_VOLUME"
 
     ik_target_name = f"Leg_Foot_Ctrl_{side}"
     if ik_target_name in pose_bones:
@@ -1332,11 +1219,17 @@ def _setup_head_pose(
     pose_bones = skeleton.pose.bones
     neck_name = "Head_Neck_Ctrl"
     if neck_name in pose_bones:
-        _assign_shape(pose_bones[neck_name], shapes["circle"], 1.15)
+        _assign_shape(
+            pose_bones[neck_name], shapes.get("headphone") or shapes["circle"], 1.15
+        )
         _bone_color(pose_bones[neck_name], dracula.PURPLE)
     head_name = "Head_Ctrl"
     if head_name in pose_bones:
-        _assign_shape(pose_bones[head_name], shapes["circle"], (0.6, 0.8, 0.8))
+        _assign_shape(
+            pose_bones[head_name],
+            shapes.get("headphone") or shapes["circle"],
+            (0.6, 0.8, 0.8),
+        )
         _bone_color(pose_bones[head_name], dracula.PURPLE)
 
 
@@ -1501,6 +1394,729 @@ def compute_bone_perpendicular_radius(
         return None
     radii.sort()
     return radii[min(int(len(radii) * percentile), len(radii) - 1)]
+
+
+CONTROL_FIT_STANDOFF = 1.1  # factor on a fitted control's radii
+CONTROL_FIT_GAP = 0.012  # fraction of the character's height added to the radii
+CONTROL_FIT_MINIMUM_POINTS = 12
+CONTROL_FIT_OWNERSHIP = 0.5  # share of a vertex's weight its control's bones must hold
+
+
+class Skin(NamedTuple):
+    """Rest positions in armature space, edges, faces and per-bone weights of a skeleton's skinned meshes."""
+
+    positions: np.ndarray
+    edges: np.ndarray
+    corner_edges: np.ndarray
+    corner_faces: np.ndarray
+    weights: np.ndarray
+    columns: dict[str, int]
+
+
+class ControlShape(Enum):
+    """How a control's shape is fitted to the skin."""
+
+    RING = "ring"
+    ARC = "arc"
+    HEADPHONE = "headphone"
+    PLATES = "plates"
+    LOLLIPOP = "lollipop"
+
+
+class ControlFit(NamedTuple):
+    """Where a control is fitted to the skin: planes to try in turn, the bones that own the skin there, and how it may turn."""
+
+    origins: tuple[mathutils.Vector, ...]
+    normal: mathutils.Vector
+    across: mathutils.Vector
+    owners: frozenset[str]
+    shape: ControlShape = ControlShape.RING
+    turn: bool = True
+    factor: float = 1.0
+    flatten: float = 1.0  # factor on the shape's extent along the bone
+    span: float = 0.0
+    mirror: bool = False  # take the nearer of each pair of mirrored directions, so a one-sided accessory does not swell the shape
+    lift: float = 0.0  # fraction of the owned skin's reach along the normal the origin rises by, which then sets the span
+
+
+def mesh_weights(
+    mesh_object: bpy.types.Object, bone_names: set[str]
+) -> tuple[dict[str, int], np.ndarray]:
+    """Return the column of each bone the mesh is weighted to and its vertices' weights in those columns."""
+    columns: dict[str, int] = {}
+    group_columns = {
+        group.index: columns.setdefault(group.name, len(columns))
+        for group in mesh_object.vertex_groups
+        if group.name in bone_names
+    }
+    weights = np.zeros((len(mesh_object.data.vertices), max(len(columns), 1)))
+    for vertex in mesh_object.data.vertices:
+        for element in vertex.groups:
+            column = group_columns.get(element.group)
+            if column is not None:
+                weights[vertex.index, column] = element.weight
+    return columns, weights
+
+
+def sample_skin(skeleton: bpy.types.Object, meshes: list[bpy.types.Object]) -> Skin:
+    if not meshes:
+        empty = np.zeros(0, dtype=np.int64)
+        return Skin(
+            np.zeros((0, 3)),
+            np.zeros((0, 2), dtype=np.int64),
+            empty,
+            empty,
+            np.zeros((0, 1)),
+            {},
+        )
+    to_armature = skeleton.matrix_world.inverted()
+    bone_names = {bone.name for bone in skeleton.data.bones}
+    columns: dict[str, int] = {}
+    positions, edges, corner_edges, corner_faces, blocks = [], [], [], [], []
+    offset = edge_offset = face_offset = 0
+    for mesh_object in meshes:
+        mesh = mesh_object.data
+        loop_edges = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("edge_index", loop_edges)
+        loop_totals = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", loop_totals)
+        corner_edges.append(loop_edges.astype(np.int64) + edge_offset)
+        corner_faces.append(
+            np.repeat(np.arange(len(mesh.polygons)), loop_totals) + face_offset
+        )
+        edge_offset += len(mesh.edges)
+        face_offset += len(mesh.polygons)
+        coordinates = np.empty(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", coordinates)
+        matrix = np.array(to_armature @ mesh_object.matrix_world)
+        positions.append(coordinates.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3])
+        indices = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+        mesh.edges.foreach_get("vertices", indices)
+        edges.append(indices.reshape(-1, 2).astype(np.int64) + offset)
+        mesh_columns, block = mesh_weights(mesh_object, bone_names)
+        for name in mesh_columns:
+            columns.setdefault(name, len(columns))
+        blocks.append((offset, mesh_columns, block))
+        offset += len(mesh.vertices)
+    weights = np.zeros((offset, max(len(columns), 1)))
+    for start, mesh_columns, block in blocks:
+        for name, column in mesh_columns.items():
+            weights[start : start + len(block), columns[name]] = block[:, column]
+    return _weld_skin(
+        Skin(
+            np.concatenate(positions),
+            np.concatenate(edges),
+            np.concatenate(corner_edges),
+            np.concatenate(corner_faces),
+            weights,
+            columns,
+        )
+    )
+
+
+def _weld_skin(skin: Skin) -> Skin:
+    """Merge vertices that share a position, which imports split along UV seams, so outlines run across them."""
+    keys = np.round(skin.positions / 1e-6).astype(np.int64)
+    _, first, vertex_of = np.unique(
+        keys, axis=0, return_index=True, return_inverse=True
+    )
+    edges = np.sort(vertex_of.reshape(-1)[skin.edges], axis=1)
+    unique_edges, edge_of = np.unique(edges, axis=0, return_inverse=True)
+    return Skin(
+        skin.positions[first],
+        unique_edges,
+        edge_of.reshape(-1)[skin.corner_edges],
+        skin.corner_faces,
+        skin.weights[first],
+        skin.columns,
+    )
+
+
+def weight_share(
+    weights: np.ndarray, columns: dict[str, int], owners: frozenset[str]
+) -> np.ndarray:
+    """Return each vertex's share of its weight held by the owner bones, from 0 to 1."""
+    held_columns = [columns[name] for name in owners if name in columns]
+    total = weights.sum(axis=1)
+    held = (
+        weights[:, held_columns].sum(axis=1) if held_columns else np.zeros(len(total))
+    )
+    return np.divide(held, total, out=np.zeros_like(total), where=total > 0.0)
+
+
+def skin_ownership(skin: Skin, owners: frozenset[str]) -> np.ndarray:
+    """Return each vertex's share of its weight held by the owner bones, from 0 to 1."""
+    return weight_share(skin.weights, skin.columns, owners)
+
+
+def _slice_loops(crossing: np.ndarray, skin: Skin) -> np.ndarray:
+    """Label each crossing edge with the outline it belongs to, edges joined through the faces they share."""
+    order = np.full(len(skin.edges), -1)
+    order[crossing] = np.arange(len(crossing))
+    parent = np.arange(len(crossing))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    corners = order[skin.corner_edges] >= 0
+    faces = skin.corner_faces[corners]
+    members = order[skin.corner_edges[corners]]
+    sorting = np.argsort(faces, kind="stable")
+    faces, members = faces[sorting], members[sorting]
+    for i in np.nonzero(faces[1:] == faces[:-1])[0]:
+        parent[root(members[i])] = root(members[i + 1])
+    return np.array([root(i) for i in range(len(crossing))], dtype=np.int64)
+
+
+def slice_skin(
+    skin: Skin, ownership: np.ndarray, origin: np.ndarray, normal: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the outline a plane cuts around its origin where the owners hold most of the skin, then the whole outline."""
+    distance = (skin.positions - origin) @ normal
+    start, end = skin.edges[:, 0], skin.edges[:, 1]
+    crossing = np.nonzero((distance[start] >= 0.0) != (distance[end] >= 0.0))[0]
+    if len(crossing) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+    start, end = start[crossing], end[crossing]
+    blend = distance[start] / (distance[start] - distance[end])
+    held = (
+        ownership[start] + (ownership[end] - ownership[start]) * blend
+        > CONTROL_FIT_OWNERSHIP
+    )
+    points = (
+        skin.positions[start]
+        + (skin.positions[end] - skin.positions[start]) * blend[:, None]
+    )
+    loops = _slice_loops(crossing, skin)
+    owned_loops = np.unique(loops[held])
+    if len(owned_loops) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+    offsets = points - origin
+    reach = np.linalg.norm(offsets, axis=1)
+    across = np.cross(normal, offsets[np.argmax(reach)])
+    across /= max(np.linalg.norm(across), 1e-9)
+    angles = np.arctan2(offsets @ across, offsets @ np.cross(across, normal))
+
+    def surrounds(loop: int) -> bool:
+        turns = np.sort(angles[loops == loop])
+        gaps = np.diff(np.concatenate((turns, turns[:1] + 2.0 * math.pi)))
+        return float(gaps.max()) < math.radians(120.0)
+
+    around = [loop for loop in owned_loops if surrounds(loop)]
+    if around:
+        chosen = max(around, key=lambda loop: float(np.median(reach[loops == loop])))
+    else:
+        chosen = min(owned_loops, key=lambda loop: float(reach[loops == loop].min()))
+    return points[(loops == chosen) & held], points[loops == chosen]
+
+
+def fit_ellipse(
+    points: np.ndarray, turn: bool = True
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Return the center, angle in radians and radii of an ellipse around 2D points, along their tightest box."""
+    best = None
+    for angle in np.radians(np.arange(0.0, 180.0, 3.0)) if turn else (0.0,):
+        axes = np.array(
+            [[math.cos(angle), math.sin(angle)], [-math.sin(angle), math.cos(angle)]]
+        )
+        projected = points @ axes.T
+        low, high = projected.min(axis=0), projected.max(axis=0)
+        area = float(np.prod(high - low))
+        if best is None or area < best[0]:
+            best = (area, float(angle), axes, projected, low, high)
+    _, angle, axes, projected, low, high = best
+    middle = (low + high) / 2.0
+    half = np.maximum((high - low) / 2.0, 1e-6)
+    reach = np.percentile(np.linalg.norm((projected - middle) / half, axis=1), 97)
+    return middle @ axes, angle, half * reach
+
+
+def _owned_by(
+    skeleton: bpy.types.Object, bone_name: str, claimed: set[str]
+) -> set[str]:
+    """Return the bone and the descendants no system claims, which share its skin."""
+    bone = skeleton.data.bones.get(bone_name)
+    if bone is None:
+        return set()
+    return {bone_name} | {
+        child.name for child in bone.children_recursive if child.name not in claimed
+    }
+
+
+def _control_fits(
+    skeleton: bpy.types.Object, systems: list[SystemDict]
+) -> dict[str, ControlFit]:
+    """Return where each control's shape should sit on the skin, by its role."""
+    bones = skeleton.data.bones
+    claimed = extract_bone_names(systems)
+
+    def owned(*names: str | None) -> frozenset[str]:
+        return frozenset().union(
+            *(_owned_by(skeleton, name, claimed) for name in names if name)
+        )
+
+    def ring(control: str, fractions: tuple[float, ...], *names: str | None) -> None:
+        control_bone = bones.get(control)
+        if control_bone is None:
+            return
+        frame = control_bone.matrix_local.to_3x3()
+        origins = tuple(
+            control_bone.head_local.lerp(control_bone.tail_local, fraction)
+            for fraction in fractions
+        )
+        fits[control] = ControlFit(origins, frame.col[1], frame.col[0], owned(*names))
+
+    fits: dict[str, ControlFit] = {}
+    arms = [system for system in systems if system["type"] == "arm"]
+    legs = [system for system in systems if system["type"] == "leg"]
+    for system in systems:
+        system_type = system["type"]
+        if system_type == "arm":
+            side = system["side"]
+            ring(f"Arm_Upper_Ctrl_{side}", (0.5, 0.6, 0.7, 0.8), system["upper_arm"])
+            ring(f"Arm_Lower_Ctrl_{side}", (0.5,), system["forearm"])
+            ring(f"Arm_Hand_Ctrl_{side}", (0.25,), system["hand"])
+            shoulder = bones.get(f"Arm_Shoulder_Ctrl_{side}")
+            if shoulder is not None and system.get("shoulder"):
+                along = shoulder.tail_local - shoulder.head_local
+                across = mathutils.Vector((along.x, along.y, 0.0))
+                if across.length > 1e-6:
+                    fits[shoulder.name] = ControlFit(
+                        (shoulder.head_local, shoulder.tail_local),
+                        mathutils.Vector((0.0, 0.0, 1.0)),
+                        across.normalized(),
+                        frozenset(),
+                        ControlShape.ARC,
+                        span=across.length,
+                    )
+        elif system_type == "leg":
+            side = system["side"]
+            foot = bones.get(f"Leg_IK_Ctrl_{side}")
+            if foot is not None:
+                frame = foot.matrix_local.to_3x3()
+                fits[foot.name] = ControlFit(
+                    (foot.head_local,),
+                    frame.col[1],
+                    frame.col[0],
+                    owned(system["lower_leg"], system["foot"], system.get("toe")),
+                    ControlShape.HEADPHONE,
+                    span=foot.length,
+                )
+                toe = bones.get(f"Leg_Ball_Ctrl_{side}")
+                if toe is not None:
+                    frame = toe.matrix_local.to_3x3()
+                    ahead = -foot.matrix_local.to_3x3().col[1]
+                    ahead.z = 0.0
+                    fits[toe.name] = ControlFit(
+                        (toe.head_local,),
+                        ahead.normalized(),
+                        frame.col[0],
+                        owned(system["foot"], system.get("toe")),
+                        ControlShape.HEADPHONE,
+                        span=foot.length,
+                    )
+                roll = bones.get(f"Leg_Roll_Ctrl_{side}")
+                if roll is not None:
+                    frame = roll.matrix_local.to_3x3()
+                    fits[roll.name] = ControlFit(
+                        (roll.head_local,),
+                        frame.col[1],
+                        frame.col[0],
+                        owned(system["foot"], system.get("toe")),
+                        ControlShape.LOLLIPOP,
+                        span=foot.length,
+                    )
+        elif system_type == "head":
+            neck = bones.get("Head_Neck_Ctrl")
+            upper_arms = [bones.get(arm["upper_arm"]) for arm in arms]
+            upper_arms = [bone for bone in upper_arms if bone is not None]
+            if neck is not None:
+                frame = neck.matrix_local.to_3x3()
+                shoulders = (
+                    (upper_arms[0].head_local - upper_arms[-1].head_local).length / 2.0
+                    if len(upper_arms) > 1
+                    else 3.0 * neck.length
+                )
+                fits[neck.name] = ControlFit(
+                    (neck.head_local.lerp(neck.tail_local, NECK_FIT_HEIGHT),),
+                    -frame.col[2],
+                    frame.col[0],
+                    frozenset(),
+                    ControlShape.HEADPHONE,
+                    span=shoulders,
+                    mirror=True,
+                )
+            head = bones.get("Head_Ctrl")
+            if head is not None:
+                frame = head.matrix_local.to_3x3()
+                fits[head.name] = ControlFit(
+                    (head.head_local,),
+                    frame.col[1],
+                    frame.col[0],
+                    owned(system["head"]),
+                    ControlShape.HEADPHONE,
+                    lift=HEADPHONE_FIT_HEIGHT,
+                )
+        elif system_type == "finger":
+            for i, bone_name in enumerate(system.get("chain") or []):
+                ring(_finger_ctrl_name(system, i), (0.5,), bone_name)
+        elif system_type == "spine":
+            vertebrae = system.get("vertebrae") or []
+            chest = bones.get("Spine_Chest_Ctrl")
+            upper_arms = [bones.get(arm["upper_arm"]) for arm in arms]
+            upper_arms = [bone for bone in upper_arms if bone is not None]
+            if chest is not None and upper_arms:
+                armpit = sum(
+                    bone.head_local.z - 0.35 * bone.length for bone in upper_arms
+                ) / len(upper_arms)
+                frame = chest.matrix_local.to_3x3()
+                axis = frame.col[1]
+                distance = (
+                    (armpit - chest.head_local.z) / axis.z if abs(axis.z) > 0.1 else 0.0
+                )
+                fits[chest.name] = ControlFit(
+                    (chest.head_local + axis * distance,),
+                    axis,
+                    frame.col[0],
+                    owned(*vertebrae, *(arm.get("shoulder") for arm in arms)),
+                    ControlShape.PLATES,
+                    turn=False,
+                )
+            pelvis = bones.get(system.get("pelvis") or "")
+            if pelvis is not None:
+                origins = (pelvis.head_local.copy(),)
+                first = bones.get(vertebrae[0]) if vertebrae else None
+                if first is not None:
+                    origins += (pelvis.head_local.lerp(first.head_local, 0.5),)
+                owners = owned(
+                    system["pelvis"],
+                    vertebrae[0] if vertebrae else None,
+                    *(leg.get("upper_leg") for leg in legs),
+                )
+                for control, factor in (
+                    ("Spine_Pelvis_Ctrl", 1.25),
+                    ("Spine_Hips_Ctrl", 1.1),
+                ):
+                    control_bone = bones.get(control)
+                    if control_bone is None:
+                        continue
+                    frame = control_bone.matrix_local.to_3x3()
+                    fits[control] = ControlFit(
+                        origins,
+                        frame.col[1],
+                        frame.col[0],
+                        owners,
+                        turn=False,
+                        factor=factor,
+                        flatten=0.8,
+                    )
+    return fits
+
+
+def _shape_half_extents(shape: bpy.types.Object) -> tuple[float, float]:
+    """Return the shape's half extents along its X and Z axes, across the bone."""
+    if shape.type != "MESH" or not shape.data.vertices:
+        return 1.0, 1.0
+    coordinates = np.array([vertex.co for vertex in shape.data.vertices])
+    half = (coordinates.max(axis=0) - coordinates.min(axis=0)) / 2.0
+    return max(float(half[0]), 1e-3), max(float(half[2]), 1e-3)
+
+
+def _slice_apart(
+    skin: Skin,
+    ownership: np.ndarray,
+    origins: tuple[mathutils.Vector, ...],
+    normal: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return the first origin whose outline stands apart from the rest of the body, else the first with enough skin."""
+    fallback = None
+    for candidate in origins:
+        origin = np.array(candidate)
+        points, outline = slice_skin(skin, ownership, origin, normal)
+        if len(points) < CONTROL_FIT_MINIMUM_POINTS:
+            continue
+        reach = np.median(np.linalg.norm(points - origin, axis=1))
+        if np.linalg.norm(outline - origin, axis=1).max() < 2.5 * reach:
+            return origin, points
+        if fallback is None:
+            fallback = origin, points
+    return fallback
+
+
+class Outline(NamedTuple):
+    """An ellipse around the skin across a bone: its center, its two axes across the bone, its radii and the bone's axis."""
+
+    center: np.ndarray
+    first: np.ndarray
+    second: np.ndarray
+    radii: np.ndarray
+    normal: np.ndarray
+
+
+def fit_outline(skin: Skin, fit: ControlFit, gap: float) -> Outline | None:
+    """Return the ellipse a control's shape should follow around the skin its owners hold, or None when too little is found."""
+    ownership = skin_ownership(skin, fit.owners)
+    normal = np.array(fit.normal.normalized())
+    across = np.array(fit.across) - np.dot(fit.across, normal) * normal
+    across /= max(np.linalg.norm(across), 1e-9)
+    down = np.cross(normal, across)
+    found = _slice_apart(skin, ownership, fit.origins, normal)
+    if found is None:
+        return None
+    origin, points = found
+    flat = np.stack(((points - origin) @ across, (points - origin) @ down), axis=1)
+    middle, angle, radii = fit_ellipse(flat, fit.turn)
+    return Outline(
+        origin + across * middle[0] + down * middle[1],
+        across * math.cos(angle) + down * math.sin(angle),
+        -across * math.sin(angle) + down * math.cos(angle),
+        (radii * CONTROL_FIT_STANDOFF + gap) * fit.factor,
+        normal,
+    )
+
+
+def fit_control_to_skin(
+    pose_bone: bpy.types.PoseBone, skin: Skin, fit: ControlFit, gap: float
+) -> bool:
+    """Place, turn and scale a control's shape around the skin its owners hold, or return False when too little is found."""
+    outline = fit_outline(skin, fit, gap)
+    if outline is None:
+        return False
+    center, first, second, radii, normal = outline
+    rotation = mathutils.Matrix((first, normal, second)).transposed()
+    if rotation.determinant() < 0.0:
+        rotation = mathutils.Matrix((first, normal, -second)).transposed()
+    rest = pose_bone.bone.matrix_local
+    local_rotation = rest.to_3x3().inverted() @ rotation
+    half_x, half_z = _shape_half_extents(pose_bone.custom_shape)
+    current = pose_bone.custom_shape_scale_xyz
+    pose_bone.custom_shape_translation = rest.inverted() @ mathutils.Vector(center)
+    pose_bone.custom_shape_rotation_euler = local_rotation.to_euler("XYZ")
+    pose_bone.custom_shape_scale_xyz = (
+        math.copysign(radii[0] / half_x, current[0]),
+        math.copysign(
+            fit.flatten * (radii[0] + radii[1]) / (half_x + half_z), current[1]
+        ),
+        math.copysign(radii[1] / half_z, current[2]),
+    )
+    return True
+
+
+PLATES_FIT_HEIGHT = (
+    0.5  # half a chest plate's height, as a fraction of the chest's half width
+)
+PLATES_FIT_DROP = (
+    0.5  # how far the plates sit below the armpits, as a fraction of their half height
+)
+
+
+def clear_plates(
+    sides: np.ndarray, depths: np.ndarray, around: float, gap: float
+) -> tuple[float, float]:
+    """Return the middle and half depth of two plates bent around an ellipse this wide that clear every point by the gap, front and back."""
+    bend = np.sqrt(np.clip(1.0 - (sides / around) ** 2, 1e-3, 1.0))
+    best = None
+    for middle in np.linspace(depths.min(), depths.max(), 64):
+        half = max(
+            float(((depths + gap - middle) / bend).max()),
+            float(((middle - depths + gap) / bend).max()),
+        )
+        if best is None or half < best[1]:
+            best = (float(middle), half)
+    return best
+
+
+def fit_plates_to_skin(
+    pose_bone: bpy.types.PoseBone, skin: Skin, fit: ControlFit, gap: float
+) -> bool:
+    """Wrap a control's plates around the body just off the front and back of the skin around its bone, or return False when too little is found."""
+    outline = fit_outline(skin, fit, gap)
+    if outline is None:
+        return False
+    center, first, second, radii, normal = outline
+    around = float(radii[0])
+    height = PLATES_FIT_HEIGHT * around
+    center = center - normal * PLATES_FIT_DROP * height
+    offsets = (
+        skin.positions[skin_ownership(skin, fit.owners) > CONTROL_FIT_OWNERSHIP]
+        - center
+    )
+    behind = (np.abs(offsets @ first) < around * math.sin(CHEST_SHAPE_SWEEP)) & (
+        np.abs(offsets @ normal) < height
+    )
+    if behind.sum() < CONTROL_FIT_MINIMUM_POINTS:
+        return False
+    middle, half = clear_plates(
+        offsets[behind] @ first, offsets[behind] @ second, around, gap
+    )
+    center = center + second * middle
+    rotation = mathutils.Matrix((first, second, normal)).transposed()
+    if rotation.determinant() < 0.0:
+        rotation = mathutils.Matrix((-first, second, normal)).transposed()
+    rest = pose_bone.bone.matrix_local
+    pose_bone.custom_shape_translation = rest.inverted() @ mathutils.Vector(center)
+    pose_bone.custom_shape_rotation_euler = (
+        rest.to_3x3().inverted() @ rotation
+    ).to_euler("XYZ")
+    pose_bone.custom_shape_scale_xyz = (around, half, height)
+    return True
+
+
+ARC_FIT_BINS = 14
+ARC_FIT_SLICE = 0.15  # half the thickness of the slab a shoulder arc measures, as a fraction of the clavicle's span
+ARC_FIT_WIDTH = 0.5  # half a shoulder arc's width, as a fraction of its mean radius
+
+
+def arc_reach(
+    points: np.ndarray, sweep: tuple[float, float] = ARC_SHAPE_SWEEP
+) -> np.ndarray:
+    """Return how far 2D points reach from the origin in each direction an arc sweeps, NaN where none lie."""
+    low, high = sweep
+    angles = np.arctan2(points[:, 1], points[:, 0])
+    bins = np.floor((angles - low) / (high - low) * ARC_FIT_BINS).astype(int)
+    lengths = np.linalg.norm(points, axis=1)
+    reach = np.full(ARC_FIT_BINS, np.nan)
+    for index in range(ARC_FIT_BINS):
+        members = bins == index
+        if members.any():
+            reach[index] = lengths[members].max()
+    return reach
+
+
+def fit_arc(
+    reach: np.ndarray, sweep: tuple[float, float] = ARC_SHAPE_SWEEP
+) -> tuple[float, float] | None:
+    """Return the radii along X and Y of the smallest ellipse around the origin clearing the reach in each direction an arc sweeps, or None when too few directions hold any."""
+    found = ~np.isnan(reach)
+    if found.sum() < ARC_FIT_BINS // 2:
+        return None
+    low, high = sweep
+    turns = low + (np.arange(ARC_FIT_BINS)[found] + 0.5) * (high - low) / ARC_FIT_BINS
+    points = np.column_stack((np.cos(turns), np.sin(turns))) * reach[found, None]
+    best = None
+    for aspect in np.linspace(0.3, 1.5, 25):
+        radius = float(np.percentile(np.hypot(points[:, 0], points[:, 1] / aspect), 90))
+        if best is None or radius * radius * aspect < best[0]:
+            best = (radius * radius * aspect, radius, radius * aspect)
+    return best[1], best[2]
+
+
+def _arc_frame(fit: ControlFit) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the front, side and up axes a shoulder arc wraps around, front toward -Y as Blender characters face."""
+    up = np.array(fit.normal.normalized())
+    front = np.cross(np.array(fit.across.normalized()), up)
+    if front[1] > 0.0:
+        front = -front
+    return front, np.cross(up, front), up
+
+
+def shoulder_reach(skin: Skin, fit: ControlFit) -> np.ndarray:
+    """Return how far the skin reaches from a shoulder arc's joint, front over to back, in a slab across the shoulder."""
+    front, side, up = _arc_frame(fit)
+    offsets = skin.positions - np.array(fit.origins[-1])
+    flat = np.column_stack((offsets @ front, offsets @ up))
+    near = (np.abs(offsets @ side) < ARC_FIT_SLICE * fit.span) & (
+        np.linalg.norm(flat, axis=1) < fit.span
+    )
+    return arc_reach(flat[near])
+
+
+def fit_arc_to_skin(
+    pose_bone: bpy.types.PoseBone, fit: ControlFit, reach: np.ndarray, gap: float
+) -> bool:
+    """Wrap a control's arc front to back over the joint at its tail, clearing the reach, or return False when too little is known."""
+    radii = fit_arc(reach)
+    if radii is None:
+        return False
+    across, upward = (radius + gap for radius in radii)
+    front, side, up = _arc_frame(fit)
+    rotation = mathutils.Matrix((front, side, up)).transposed()
+    rest = pose_bone.bone.matrix_local
+    pose_bone.custom_shape_translation = rest.inverted() @ mathutils.Vector(
+        fit.origins[-1]
+    )
+    pose_bone.custom_shape_rotation_euler = (
+        rest.to_3x3().inverted() @ rotation
+    ).to_euler("XYZ")
+    pose_bone.custom_shape_scale_xyz = (
+        across,
+        ARC_FIT_WIDTH * (across + upward) / 2.0,
+        upward,
+    )
+    return True
+
+
+NECK_FIT_HEIGHT = 0.75  # fraction of the neck the headphone wraps behind, high enough to clear the shoulders
+HEADPHONE_FIT_HEIGHT = 0.3  # fraction of the way up the head the ears sit
+HEADPHONE_FIT_SLICE = 0.15  # half the thickness of the slab a headphone measures, as a fraction of its span
+
+
+def fit_headphone_to_skin(
+    pose_bone: bpy.types.PoseBone, skin: Skin, fit: ControlFit, gap: float
+) -> bool:
+    """Wrap a control's headphone from side to side around the skin, its arc toward the fit's normal, or return False when too little is found."""
+    bulge = np.array(fit.normal.normalized())
+    side = np.array(fit.across) - np.dot(fit.across, bulge) * bulge
+    side /= max(np.linalg.norm(side), 1e-9)
+    depth = np.cross(bulge, side)
+    center = np.array(fit.origins[0])
+    offsets = skin.positions - center
+    if fit.owners:
+        offsets = offsets[skin_ownership(skin, fit.owners) > CONTROL_FIT_OWNERSHIP]
+    span = fit.span
+    if fit.lift and len(offsets):
+        span = float((offsets @ bulge).max())
+        center = center + bulge * fit.lift * span
+        offsets = offsets - bulge * fit.lift * span
+    if span <= 0.0:
+        return False
+    flat = np.column_stack((offsets @ side, offsets @ bulge))
+    near = (np.abs(offsets @ depth) < HEADPHONE_FIT_SLICE * span) & (
+        np.linalg.norm(flat, axis=1) < span
+    )
+    reach = arc_reach(flat[near], HEADPHONE_SHAPE_SWEEP)
+    if fit.mirror:
+        reach = np.fmin(reach, reach[::-1])
+    radii = fit_arc(reach, HEADPHONE_SHAPE_SWEEP)
+    if radii is None:
+        return False
+    across, outward = (radius + gap for radius in radii)
+    rotation = mathutils.Matrix((side, depth, bulge)).transposed()
+    rest = pose_bone.bone.matrix_local
+    pose_bone.custom_shape_translation = rest.inverted() @ mathutils.Vector(center)
+    pose_bone.custom_shape_rotation_euler = (
+        rest.to_3x3().inverted() @ rotation
+    ).to_euler("XYZ")
+    pose_bone.custom_shape_scale_xyz = (across, outward, outward)
+    return True
+
+
+LOLLIPOP_FIT_REACH = (
+    0.3  # how far from its stick a lollipop looks for skin, as a fraction of its span
+)
+
+
+def fit_lollipop_to_skin(
+    pose_bone: bpy.types.PoseBone, skin: Skin, fit: ControlFit, gap: float
+) -> bool:
+    """Stretch a control's lollipop along its bone until the circle clears the skin over its pivot, or return False when none is found."""
+    axis = np.array(fit.normal.normalized())
+    offsets = skin.positions[
+        skin_ownership(skin, fit.owners) > CONTROL_FIT_OWNERSHIP
+    ] - np.array(fit.origins[0])
+    along = offsets @ axis
+    away = np.linalg.norm(offsets - np.outer(along, axis), axis=1)
+    near = away < LOLLIPOP_FIT_REACH * fit.span
+    if not near.any():
+        return False
+    length = max(float(along[near].max()), 0.0) + gap
+    pose_bone.custom_shape_translation = (0.0, 0.0, 0.0)
+    pose_bone.custom_shape_rotation_euler = (0.0, 0.0, 0.0)
+    pose_bone.custom_shape_scale_xyz = (length, length, length)
+    return True
 
 
 def _build_control_to_deform_map(systems: list[SystemDict]) -> dict[str, str]:
@@ -1932,19 +2548,28 @@ def apply_adaptive_control_scales(
     skeleton: bpy.types.Object,
     systems: list[SystemDict],
 ) -> None:
-    """Scale control bone display shapes adaptively based on the skinned mesh geometry.
+    """Fit each control's display shape to the skinned mesh around it.
 
-    For each control bone, finds the perpendicular bounding radius of the vertices
-    weighted to its corresponding deform bone and uses that as the display scale.
-    Bones with no weighted vertices fall back to five percent of the character's height.
-    The sign on each axis is preserved so that intentional flips (e.g. Spine_Hips_Ctrl)
-    are not overridden.
+    Rings follow the outline the skin makes across the bone, shoulder arcs wrap
+    front to back over the joint they end at, the same on both sides, headphones
+    go ear to ear over the head and around the back of each ankle, and any control too little skin is found for
+    falls back to the perpendicular radius of its deform bone's vertices, or five
+    percent of the character's height. The sign on each axis is preserved so that
+    intentional flips (e.g. Spine_Hips_Ctrl) are not overridden.
     """
     _POLE_CONTROL_SCALE = 0.05
 
     meshes = get_skinned_meshes(skeleton)
     extents = compute_mesh_bounding_extents(meshes)
     fallback_scale = extents[2] * 0.05
+    skin = sample_skin(skeleton, meshes)
+    fits = _control_fits(skeleton, systems)
+    reaches = [
+        shoulder_reach(skin, fit)
+        for fit in fits.values()
+        if fit.shape is ControlShape.ARC
+    ]
+    shared_reach = np.fmin.reduce(np.array(reaches), axis=0) if reaches else None
     control_to_deform = _build_control_to_deform_map(systems)
     pole_names = {
         f"Leg_Pole_Ctrl_{system['side']}"
@@ -1952,7 +2577,7 @@ def apply_adaptive_control_scales(
         if system["type"] == "leg"
     }
     for pose_bone in skeleton.pose.bones:
-        if not pose_bone.custom_shape:
+        if not pose_bone.custom_shape or GUIDE_SUFFIX in pose_bone.name:
             continue
         pose_bone.use_custom_shape_bone_size = False
         shape_half_extent = compute_shape_perpendicular_half_extent(
@@ -1973,6 +2598,22 @@ def apply_adaptive_control_scales(
                 pole_scale,
                 pole_scale,
             )
+            continue
+        fit = fits.get(pose_bone.name)
+        gap = extents[2] * CONTROL_FIT_GAP
+        if fit is None:
+            fitted = False
+        elif fit.shape is ControlShape.ARC:
+            fitted = fit_arc_to_skin(pose_bone, fit, shared_reach, gap)
+        elif fit.shape is ControlShape.HEADPHONE:
+            fitted = fit_headphone_to_skin(pose_bone, skin, fit, gap)
+        elif fit.shape is ControlShape.PLATES:
+            fitted = fit_plates_to_skin(pose_bone, skin, fit, gap)
+        elif fit.shape is ControlShape.LOLLIPOP:
+            fitted = fit_lollipop_to_skin(pose_bone, skin, fit, gap)
+        else:
+            fitted = fit_control_to_skin(pose_bone, skin, fit, gap)
+        if fitted:
             continue
         deform_bone_name = control_to_deform.get(pose_bone.name)
         radius = (
@@ -2149,7 +2790,7 @@ def wire_deform_constraints(
                     armature, system["upper_leg"], system["lower_leg"], pole_name
                 )
     for bone in armature.data.bones:
-        if CONTROL_SUFFIX not in bone.name:
+        if not shown_with_controls(bone.name):
             bone.hide = True
 
 
@@ -2190,7 +2831,7 @@ def remove_control_rig_bones(skeleton: bpy.types.Object) -> None:
     control_bone_names = {
         b.name
         for b in skeleton.data.bones
-        if CONTROL_SUFFIX in b.name or MECHANISM_SUFFIX in b.name
+        if shown_with_controls(b.name) or MECHANISM_SUFFIX in b.name
     }
     spine_curves = []
     for pose_bone in skeleton.pose.bones:
