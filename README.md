@@ -36,6 +36,7 @@ Every shortcut Yello adds is listed in its add-on preferences, under Keymap, whe
 - **Import Skeleton**: Import a glTF or GLB ready for Generate Control Rig. Bone shapes are skipped, bone lengths are fitted to their children, and the armature is left at rest. Two options in the file browser, both on by default: Apply Transforms applies the armature's transforms, such as Meshy's 0.01 scale, with its clips' translations scaled to match, and Keep Animations keeps the clips as actions instead of deleting them.
 - **Show Deformers**: Show or hide all deforming bones together, in object, pose or edit mode. On the Show row with the two below, each button pressed while what it shows is on.
 - **Show Control Rig**: Show or hide all control rig controls together, in object, pose or edit mode.
+- **Show Control Influence**: While posing, tint the skin the active control moves in the control's color, fading with the weights.
 - **Show In Front**: Draw the selected armatures in front of other objects, or stop, in object, pose or edit mode.
 - **Create Bone Aligned Object**: Create an empty aligned to the active bone in pose mode.
 - **Distribute Bones Evenly**: Straighten a chain and distribute bone lengths evenly.

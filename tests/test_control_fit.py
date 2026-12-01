@@ -169,5 +169,49 @@ class TestClearPlates(unittest.TestCase):
         self.assertLessEqual(middle - half * bend, -1.1 + 1e-6)
 
 
+class TestControlInfluenceBones(unittest.TestCase):
+    SYSTEMS = [
+        {
+            "type": "spine",
+            "pelvis": "Hips",
+            "vertebrae": ["Spine1", "Spine2", "Spine3"],
+        },
+        {
+            "type": "leg",
+            "side": "L",
+            "upper_leg": "UpLeg",
+            "lower_leg": "Leg",
+            "foot": "Foot",
+            "toe": "Toe",
+        },
+        {
+            "type": "arm",
+            "side": "L",
+            "shoulder": "Shoulder",
+            "upper_arm": "Arm",
+            "forearm": "ForeArm",
+            "hand": "Hand",
+        },
+    ]
+
+    def test_follows_the_bone_a_control_drives(self):
+        self.assertEqual(
+            rigging.control_influence_bones(self.SYSTEMS, "Arm_Upper_Ctrl_L"), {"Arm"}
+        )
+
+    def test_reaches_the_whole_part_a_leg_control_moves(self):
+        influence = rigging.control_influence_bones
+        self.assertEqual(influence(self.SYSTEMS, "Leg_IK_Ctrl_L"), {"Foot", "Toe"})
+        self.assertEqual(influence(self.SYSTEMS, "Leg_Pole_Ctrl_L"), {"UpLeg", "Leg"})
+        self.assertEqual(
+            influence(self.SYSTEMS, "Spine_Chest_Ctrl"), {"Spine2", "Spine3"}
+        )
+
+    def test_is_empty_for_a_control_that_drives_nothing(self):
+        self.assertEqual(
+            rigging.control_influence_bones(self.SYSTEMS, "Root_Ctrl"), set()
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

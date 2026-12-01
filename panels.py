@@ -84,6 +84,14 @@ class YELLO_PT_rigging(Panel):
             depress=_armature_state(context, rigging.controls_shown),
         )
         buttons.operator(
+            "armature.toggle_control_influence",
+            text="Influence",
+            icon="MOD_VERTEX_WEIGHT",
+            depress=_armature_state(
+                context, lambda context: rigging.influence_shown(context.object)
+            ),
+        )
+        buttons.operator(
             "armature.toggle_in_front",
             text="In Front",
             icon="XRAY",

@@ -226,6 +226,31 @@ class ToggleControlRigVisibilityOperator(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ToggleControlInfluenceOperator(bpy.types.Operator):
+    """Toggle tinting the skin the active control moves, following the active armature."""
+
+    bl_idname = "armature.toggle_control_influence"
+    bl_label = "Show Control Influence"
+    bl_description = "Tint the skin the active control moves in its color while posing, on the selected armatures"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        obj = context.object
+        if obj is None or obj.type != "ARMATURE" or not obj.select_get():
+            return False
+        return context.mode in SHOW_MODES and rigging.has_control_rig(obj)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        shown = not rigging.influence_shown(context.object)
+        for armature in context.selected_objects:
+            if armature.type == "ARMATURE" and rigging.has_control_rig(armature):
+                armature.data[rigging.SHOW_INFLUENCE_PROPERTY_NAME] = shown
+        for area in context.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+        return {"FINISHED"}
+
+
 class AlignBoneRollsOperator(bpy.types.Operator):
     bl_idname = "armature.align_bone_rolls"
     bl_label = "Align Bone Rolls"

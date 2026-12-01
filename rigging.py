@@ -2156,6 +2156,45 @@ def _build_control_to_deform_map(systems: list[SystemDict]) -> dict[str, str]:
     return mapping
 
 
+SHOW_INFLUENCE_PROPERTY_NAME: str = "yello_show_influence"
+
+
+def influence_shown(skeleton: bpy.types.Object) -> bool:
+    """Return whether the armature tints the skin its active control moves."""
+    return bool(skeleton.data.get(SHOW_INFLUENCE_PROPERTY_NAME))
+
+
+def control_influence_bones(systems: list[SystemDict], control_name: str) -> set[str]:
+    """Return the deform bones whose skin a control moves directly."""
+    for system in systems:
+        side = system.get("side")
+        if system["type"] == "leg" and control_name.endswith(f"_{side}"):
+            if control_name.startswith("Leg_Pole_Ctrl"):
+                return {system["upper_leg"], system["lower_leg"]}
+            if control_name.startswith(
+                ("Leg_IK_Ctrl", "Leg_Foot_Ctrl", "Leg_Roll_Ctrl")
+            ):
+                return {name for name in (system["foot"], system.get("toe")) if name}
+        elif system["type"] == "spine" and control_name == "Spine_Chest_Ctrl":
+            vertebrae = system.get("vertebrae") or []
+            return set(vertebrae[1:] or vertebrae)
+    deform = _build_control_to_deform_map(systems).get(control_name)
+    return {deform} if deform else set()
+
+
+def control_influence(
+    skeleton: bpy.types.Object, systems: list[SystemDict], control_name: str
+) -> frozenset[str]:
+    """Return the deform bones whose skin a control moves, with the descendants no system claims."""
+    claimed = extract_bone_names(systems)
+    return frozenset().union(
+        *(
+            _owned_by(skeleton, name, claimed)
+            for name in control_influence_bones(systems, control_name)
+        )
+    )
+
+
 def _rest_bone_world(
     armature: bpy.types.Object, bone_name: str | None
 ) -> tuple[mathutils.Vector, mathutils.Vector] | None:
