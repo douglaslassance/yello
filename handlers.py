@@ -18,4 +18,6 @@ def register() -> None:
 
 
 def unregister() -> None:
-    bpy.app.handlers.save_pre.remove(_mark_actions_fake_user)
+    # Blender clears its handlers before disabling add-ons when it quits.
+    if _mark_actions_fake_user in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(_mark_actions_fake_user)

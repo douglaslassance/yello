@@ -1,11 +1,125 @@
 import math
-import re
+from collections.abc import Callable
 
 import bpy
 import mathutils
+from bpy_extras.io_utils import ImportHelper
 
-from .. import misc, rigging
+from .. import animation, control_shapes, misc, rigging
 from ..contexts import CursorContext, ModeContext, SelectionContext
+
+UNIFORM_SCALE_TOLERANCE: float = 1e-4
+
+
+def _scale_location_keys(actions: list[bpy.types.Action], factor: float) -> None:
+    """Scale every location key by factor, since applying an armature's scale leaves its clips' translations in the old units."""
+    for action in actions:
+        fcurves = animation.get_action_fcurves(action)
+        for fcurve in fcurves or []:
+            path = fcurve.data_path
+            if not (path.startswith("pose.bones[") and path.endswith(".location")):
+                continue
+            for keyframe in fcurve.keyframe_points:
+                keyframe.co.y *= factor
+                keyframe.handle_left.y *= factor
+                keyframe.handle_right.y *= factor
+            fcurve.update()
+
+
+def _prepare_armature(
+    context: bpy.types.Context,
+    armature: bpy.types.Object,
+    actions: list[bpy.types.Action],
+    apply_transforms: bool,
+) -> int:
+    """Put the armature at rest, its transforms applied when asked and its bone lengths fitted, and return how many bones it fitted."""
+    if armature.animation_data:
+        armature.animation_data.action = None
+        for track in list(armature.animation_data.nla_tracks):
+            armature.animation_data.nla_tracks.remove(track)
+    for pose_bone in armature.pose.bones:
+        pose_bone.matrix_basis.identity()
+    if apply_transforms:
+        scale = armature.matrix_world.to_scale()
+        uniform = max(scale) - min(scale) < UNIFORM_SCALE_TOLERANCE
+        for obj in [armature] + misc.get_children(armature, recursive=True):
+            misc.apply_transforms(obj)
+        if uniform and abs(scale.x - 1.0) > UNIFORM_SCALE_TOLERANCE:
+            _scale_location_keys(actions, scale.x)
+    context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode="EDIT")
+    fitted = rigging.fit_bone_lengths(armature.data.edit_bones)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return fitted
+
+
+class ImportSkeletonOperator(bpy.types.Operator, ImportHelper):
+    """Import a glTF character's skeleton and meshes ready for Generate Control Rig."""
+
+    bl_idname = "object.import_skeleton"
+    bl_label = "Import Skeleton"
+    bl_description = (
+        "Import a glTF or GLB without bone shapes, with its bone lengths fitted and "
+        "the armature at rest, so Generate Control Rig can run right after"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".glb"
+    filter_glob: bpy.props.StringProperty(
+        default="*.glb;*.gltf",
+        options={"HIDDEN"},
+    )  # pyright: ignore [reportInvalidTypeForm]
+
+    apply_transforms: bpy.props.BoolProperty(
+        name="Apply Transforms",
+        description=(
+            "Apply the armature's transforms, such as Meshy's 0.01 scale, and scale "
+            "its clips' translations to match. Off keeps the file as it was written"
+        ),
+        default=True,
+    )  # pyright: ignore [reportInvalidTypeForm]
+
+    keep_animations: bpy.props.BoolProperty(
+        name="Keep Animations",
+        description=(
+            "Keep the file's clips as actions, with the armature left at rest. "
+            "Off deletes them, for a character you will animate from scratch"
+        ),
+        default=True,
+    )  # pyright: ignore [reportInvalidTypeForm]
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if context.object is not None and context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        objects_before = set(bpy.data.objects)
+        actions_before = set(bpy.data.actions)
+        bpy.ops.import_scene.gltf(filepath=self.filepath, disable_bone_shape=True)
+        imported = [obj for obj in bpy.data.objects if obj not in objects_before]
+        actions = [
+            action for action in bpy.data.actions if action not in actions_before
+        ]
+        armatures = [obj for obj in imported if obj.type == "ARMATURE"]
+        if not self.keep_animations:
+            for armature in armatures:
+                armature.animation_data_clear()
+            for action in actions:
+                bpy.data.actions.remove(action)
+            actions = []
+        for action in actions:
+            action.use_fake_user = True
+        fitted = sum(
+            _prepare_armature(context, armature, actions, self.apply_transforms)
+            for armature in armatures
+        )
+        if armatures:
+            misc.select_objects(armatures)
+        meshes = sum(obj.type == "MESH" for obj in imported)
+        self.report(
+            {"INFO"},
+            f"Imported {len(armatures)} armature(s), {meshes} mesh(es) and "
+            f"{len(actions)} action(s), and fitted {fitted} bone lengths.",
+        )
+        return {"FINISHED"}
 
 
 def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
@@ -22,72 +136,118 @@ def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
     bone.roll = roll
 
 
-_SIDE_PATTERNS: list[re.Pattern] = [
-    re.compile(r"^(?P<side>Left|Right)[_\-\.]?(?P<base>.+)$", re.IGNORECASE),
-    re.compile(r"^(?P<base>.+?)[_\-\.]?(?P<side>Left|Right)$", re.IGNORECASE),
-    re.compile(r"^(?P<side>[LR])[_\-\.](?P<base>.+)$", re.IGNORECASE),
-    re.compile(r"^(?P<base>.+)[_\-\.](?P<side>[LR])$", re.IGNORECASE),
-]
+SHOW_MODES: set[str] = {"OBJECT", "POSE", "EDIT_ARMATURE"}
 
 
-def _conform_bone_side_name(name: str) -> str | None:
-    """Return the bone name normalized to the .L / .R suffix convention.
-
-    Detects any Left/Right/L/R token at the start or end of the name,
-    strips it along with any adjoining separator (_, -, or .), and appends
-    the canonical .L or .R suffix. Returns None if no side token is found
-    or if the name already ends with .L or .R.
-    """
-    if name.endswith((".L", ".R")):
-        return None
-    for pattern in _SIDE_PATTERNS:
-        match = pattern.fullmatch(name)
-        if match:
-            side_token = match.group("side").upper()
-            base = match.group("base")
-            suffix = "L" if side_token in ("L", "LEFT") else "R"
-            return f"{base}.{suffix}"
-    return None
+def _toggle_bone_visibility(
+    context: bpy.types.Context,
+    matches: Callable[[bpy.types.Bone | bpy.types.EditBone], bool],
+) -> bool:
+    """Hide or show every matching bone together, following the first one, and return whether any matched."""
+    bones = rigging.visibility_bones(context, matches)
+    if not bones:
+        return False
+    should_hide = not bones[0].hide
+    for bone in bones:
+        bone.hide = should_hide
+    return True
 
 
 class ToggleDeformerVisibilityOperator(bpy.types.Operator):
     """Toggle the visibility of all deforming bones uniformly based on the first one."""
 
     bl_idname = "armature.toggle_deformer_visibility"
-    bl_label = "Toggle Deformer Visibility"
-    bl_description = "Toggle and unify the visibility of all deforming bones based on the state of the first one"
+    bl_label = "Show Deformers"
+    bl_description = (
+        "Show or hide all deforming bones together, based on the state of the first one"
+    )
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
-        if obj is None or obj.type != "ARMATURE":
+        if obj is None or obj.type != "ARMATURE" or not obj.select_get():
             return False
-        return context.mode in {"POSE", "EDIT_ARMATURE"}
+        return context.mode in SHOW_MODES
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        armature = context.object
-        if context.mode == "EDIT_ARMATURE":
-            deforming_bones = [
-                bone for bone in armature.data.edit_bones if bone.use_deform
-            ]
-            if not deforming_bones:
-                self.report({"WARNING"}, "No deforming bones found.")
-                return {"CANCELLED"}
-            should_hide = not deforming_bones[0].hide
-            for bone in deforming_bones:
-                bone.hide = should_hide
-        else:
-            deforming_pose_bones = [
-                pose_bone
-                for pose_bone in armature.pose.bones
-                if pose_bone.bone.use_deform
-            ]
-            if not deforming_pose_bones:
-                self.report({"WARNING"}, "No deforming bones found.")
-                return {"CANCELLED"}
-            should_hide = not deforming_pose_bones[0].hide
-            for pose_bone in deforming_pose_bones:
-                pose_bone.hide = should_hide
+        if not _toggle_bone_visibility(context, lambda bone: bone.use_deform):
+            self.report({"WARNING"}, "No deforming bones found.")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class ToggleInFrontOperator(bpy.types.Operator):
+    """Toggle drawing the selected armatures in front of other objects, following the active one."""
+
+    bl_idname = "armature.toggle_in_front"
+    bl_label = "Show In Front"
+    bl_description = "Draw the selected armatures in front of other objects or not, based on the state of the active one"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        obj = context.object
+        return (
+            obj is not None
+            and obj.type == "ARMATURE"
+            and obj.select_get()
+            and context.mode in SHOW_MODES
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        armatures = {
+            obj for obj in context.selected_objects if obj.type == "ARMATURE"
+        } | {context.object}
+        show_in_front = not context.object.show_in_front
+        for armature in armatures:
+            armature.show_in_front = show_in_front
+        return {"FINISHED"}
+
+
+class ToggleControlRigVisibilityOperator(bpy.types.Operator):
+    """Toggle the visibility of all control rig controls uniformly based on the first one."""
+
+    bl_idname = "armature.toggle_control_rig_visibility"
+    bl_label = "Show Control Rig"
+    bl_description = "Show or hide all control rig controls together, based on the state of the first one"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        obj = context.object
+        if obj is None or obj.type != "ARMATURE" or not obj.select_get():
+            return False
+        return context.mode in SHOW_MODES and rigging.has_control_rig(obj)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if not _toggle_bone_visibility(
+            context, lambda bone: rigging.shown_with_controls(bone.name)
+        ):
+            self.report({"WARNING"}, "No control rig controls found.")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class ToggleControlInfluenceOperator(bpy.types.Operator):
+    """Toggle tinting the skin the active control moves, following the active armature."""
+
+    bl_idname = "armature.toggle_control_influence"
+    bl_label = "Show Control Influence"
+    bl_description = "Tint the skin the active control moves in its color while posing, on the selected armatures"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        obj = context.object
+        if obj is None or obj.type != "ARMATURE" or not obj.select_get():
+            return False
+        return context.mode in SHOW_MODES and rigging.has_control_rig(obj)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        shown = not rigging.influence_shown(context.object)
+        for armature in context.selected_objects:
+            if armature.type == "ARMATURE" and rigging.has_control_rig(armature):
+                armature.data[rigging.SHOW_INFLUENCE_PROPERTY_NAME] = shown
+        for area in context.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
         return {"FINISHED"}
 
 
@@ -416,7 +576,12 @@ class BuildControlRigOperator(bpy.types.Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
-        return obj is not None and obj.type == "ARMATURE" and obj.mode == "OBJECT"
+        return (
+            obj is not None
+            and obj.type == "ARMATURE"
+            and obj.select_get()
+            and obj.mode == "OBJECT"
+        )
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         return context.window_manager.invoke_props_dialog(self, width=360)
@@ -469,6 +634,9 @@ class BuildControlRigOperator(bpy.types.Operator):
         rigging.remove_control_rig_bones(skeleton)
 
         bpy.ops.object.mode_set(mode="EDIT")
+        fitted = rigging.fit_bone_lengths(skeleton.data.edit_bones)
+        if fitted:
+            self.report({"INFO"}, f"Fitted {fitted} bone lengths to their children.")
         if self.minimize_bone_rolls and self.mode == rigging.BUILD_MODE_STRICT:
             for edit_bone in skeleton.data.edit_bones:
                 _minimize_bone_roll(edit_bone)
@@ -495,32 +663,7 @@ class BuildControlRigOperator(bpy.types.Operator):
         bpy.ops.object.mode_set(mode="OBJECT")
 
         prefix = skeleton.name
-        shapes = {
-            "circle": rigging.get_or_create_shape(
-                f"{prefix}_Circle_Shape", rigging.create_circle_shape
-            ),
-            "box": rigging.get_or_create_shape(
-                f"{prefix}_Box_Shape", rigging.create_box_shape
-            ),
-            "diamond": rigging.get_or_create_shape(
-                f"{prefix}_Diamond_Shape", rigging.create_diamond_shape
-            ),
-            "sphere": rigging.get_or_create_shape(
-                f"{prefix}_Sphere_Shape", rigging.create_sphere_shape
-            ),
-            "square": rigging.get_or_create_shape(
-                f"{prefix}_Square_Shape", rigging.create_square_shape
-            ),
-            "master": rigging.get_or_load_shape(
-                "base_controller.034", f"{prefix}_Master_Shape"
-            ),
-            "pelvis_hips": rigging.get_or_load_shape(
-                "other_controller.003", f"{prefix}_Pelvis_Shape"
-            ),
-            "hitbox": rigging.get_or_load_shape(
-                "other_controller.002", f"{prefix}_Hitbox_Shape"
-            ),
-        }
+        shapes = control_shapes.create_control_shapes(prefix)
         shapes_container = rigging.get_or_create_control_rig_container(
             skeleton, "Shapes"
         )
@@ -570,14 +713,20 @@ class RemoveControlRigOperator(bpy.types.Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
-        return obj is not None and obj.type == "ARMATURE" and obj.mode == "OBJECT"
+        return (
+            obj is not None
+            and obj.type == "ARMATURE"
+            and obj.select_get()
+            and obj.mode == "OBJECT"
+            and rigging.has_control_rig(obj)
+        )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         skeleton = context.object
         control_bone_names = [
             b.name
             for b in skeleton.data.bones
-            if rigging.CONTROL_SUFFIX in b.name or rigging.MECHANISM_SUFFIX in b.name
+            if rigging.shown_with_controls(b.name) or rigging.MECHANISM_SUFFIX in b.name
         ]
         if not control_bone_names:
             self.report({"WARNING"}, "No control rig bones found.")
@@ -588,30 +737,6 @@ class RemoveControlRigOperator(bpy.types.Operator):
         if rigging.SYSTEMS_PROPERTY_NAME in skeleton.data:
             del skeleton.data[rigging.SYSTEMS_PROPERTY_NAME]
         self.report({"INFO"}, f"Removed {len(control_bone_names)} control rig bones.")
-        return {"FINISHED"}
-
-
-class ConformBoneSideNamesOperator(bpy.types.Operator):
-    bl_idname = "armature.conform_bone_side_names"
-    bl_label = "Conform Bone Name"
-    bl_description = (
-        "Rename bones to use the .L / .R suffix convention, stripping any "
-        "Left/Right/L/R prefix or suffix and its separator (_, -, or .)."
-    )
-
-    @classmethod
-    def poll(cls, context: bpy.types.Context) -> bool:
-        obj = context.object
-        return obj is not None and obj.type == "ARMATURE" and obj.mode == "EDIT"
-
-    def execute(self, context: bpy.types.Context) -> set[str]:
-        renamed = 0
-        for bone in context.object.data.edit_bones:
-            new_name = _conform_bone_side_name(bone.name)
-            if new_name is not None:
-                bone.name = new_name
-                renamed += 1
-        self.report({"INFO"}, f"Renamed {renamed} bone(s).")
         return {"FINISHED"}
 
 
