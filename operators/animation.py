@@ -593,6 +593,7 @@ class ImportAnimationOperator(bpy.types.Operator, ImportHelper):
             self._cleanup(imported, source_actions)
             self.report({"ERROR"}, "No armature found in the imported file.")
             return {"CANCELLED"}
+        rigging.apply_armature_stored_lengths(source)
 
         source_systems, message, raw = rigging.classify_skeleton(source)
         self.report({"INFO"}, f"Ollama: {raw}")

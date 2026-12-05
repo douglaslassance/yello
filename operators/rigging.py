@@ -48,7 +48,9 @@ def _prepare_armature(
             _scale_location_keys(actions, scale.x)
     context.view_layer.objects.active = armature
     bpy.ops.object.mode_set(mode="EDIT")
-    fitted = rigging.fit_bone_lengths(armature.data.edit_bones)
+    fitted = rigging.fit_bone_lengths(
+        armature.data.edit_bones, max(armature.matrix_world.to_scale())
+    )
     bpy.ops.object.mode_set(mode="OBJECT")
     return fitted
 
@@ -609,6 +611,7 @@ class BuildControlRigOperator(bpy.types.Operator):
             self.report({"INFO"}, message)
         else:
             self.report({"INFO"}, "Reusing stored bone classification.")
+        systems = rigging.with_chains(systems, skeleton)
 
         if self.apply_transform:
             objects = [skeleton] + misc.get_children(skeleton, recursive=True)
@@ -634,7 +637,9 @@ class BuildControlRigOperator(bpy.types.Operator):
         rigging.remove_control_rig_bones(skeleton)
 
         bpy.ops.object.mode_set(mode="EDIT")
-        fitted = rigging.fit_bone_lengths(skeleton.data.edit_bones)
+        fitted = rigging.fit_bone_lengths(
+            skeleton.data.edit_bones, max(skeleton.matrix_world.to_scale())
+        )
         if fitted:
             self.report({"INFO"}, f"Fitted {fitted} bone lengths to their children.")
         if self.minimize_bone_rolls and self.mode == rigging.BUILD_MODE_STRICT:
@@ -691,6 +696,7 @@ class BuildControlRigOperator(bpy.types.Operator):
         rigging.wire_deform_constraints(skeleton, systems, spine_curve)
         rigging.wire_hitbox_constraints(skeleton, hitbox_bone_names)
         bpy.ops.object.mode_set(mode="OBJECT")
+        rigging.collect_interpolation_bones(skeleton.data)
 
         rigging.store_systems(skeleton, systems)
 

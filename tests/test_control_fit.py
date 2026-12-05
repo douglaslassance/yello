@@ -213,5 +213,152 @@ class TestControlInfluenceBones(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _fit(owner, origin, **options):
+    """Return a ring fit across Z through the origin, its owner the one bone given."""
+    return rigging.ControlFit(
+        (np.array(origin, dtype=float),),
+        np.array((0.0, 0.0, 1.0)),
+        np.array((1.0, 0.0, 0.0)),
+        frozenset({owner}),
+        **options,
+    )
+
+
+class TestMidlineControls(unittest.TestCase):
+    """A midline control mirrors onto itself and stays square to the character, whatever the skin does."""
+
+    def _slanted_skin(self):
+        positions, faces, weights = _tube(0.0, 1.0, column=0, columns=1, segments=24)
+        angle = math.radians(25.0)
+        turn = np.array(
+            [[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]]
+        )
+        stretched = np.array(positions)
+        stretched[:, :2] = (stretched[:, :2] * (1.6, 1.0)) @ turn.T + (0.3, 0.0)
+        return _skin(stretched.tolist(), faces, weights, {"Chest": 0})
+
+    def test_the_skin_alone_would_slant_and_shift_the_shape(self):
+        outline = rigging.fit_outline(
+            self._slanted_skin(), _fit("Chest", (0.0, 0.0, 0.5)), 0.0
+        )
+        self.assertGreater(outline.center[0], 0.1)
+        self.assertGreater(abs(outline.first[0] * outline.first[1]), 0.05)
+
+    def test_a_symmetric_fit_centers_on_the_midline_and_squares_its_axes(self):
+        outline = rigging.fit_outline(
+            self._slanted_skin(), _fit("Chest", (0.0, 0.0, 0.5), symmetric=True), 0.0
+        )
+        self.assertAlmostEqual(outline.center[0], 0.0, places=9)
+        for axis in (outline.first, outline.second):
+            self.assertAlmostEqual(axis[0] * axis[1], 0.0, places=9)
+
+    def test_a_midline_controls_frame_lies_on_x_zero_with_its_x_to_the_left(self):
+        head, tail, z_axis = rigging.midline_axes((0.0148, 0.0, 1.0), (0.03, 0.05, 1.3))
+        self.assertEqual((head[0], tail[0], z_axis[0]), (0.0, 0.0, 0.0))
+        self.assertAlmostEqual(float(z_axis @ (tail - head)), 0.0)
+        x_axis = np.cross(tail - head, z_axis)
+        self.assertGreater(x_axis[0], 0.0)
+
+    def test_a_bone_across_the_midline_has_no_midline_frame(self):
+        self.assertIsNone(rigging.midline_axes((-0.1, 0.0, 1.0), (0.1, 0.0, 1.0)))
+
+
+class TestDigitCells(unittest.TestCase):
+    """A digit's ring spans its share of the cross-section, by rigging.fit_cell."""
+
+    def _mitten(self):
+        """Return a flat tube 2 wide and 0.8 thick along Z, two digits fused inside it."""
+        positions, faces, weights = _tube(0.0, 1.0, column=0, columns=1, segments=48)
+        flattened = [(x, 0.4 * y, z) for x, y, z in positions]
+        return _skin(flattened, faces, weights, {"Finger1": 0})
+
+    def test_a_mitten_splits_between_its_digits(self):
+        outline = rigging.fit_outline(
+            self._mitten(),
+            _fit(
+                "Finger1",
+                (-0.5, 0.0, 0.5),
+                rivals=(((0.5, 0.0, 0.0), (0.5, 0.0, 1.0)),),
+            ),
+            1.0,
+        )
+        turns = np.linspace(0.0, 2.0 * math.pi, 360)[:, None]
+        ring = (
+            outline.center
+            + outline.first * outline.radii[0] * np.cos(turns)
+            + outline.second * outline.radii[1] * np.sin(turns)
+        )
+        self.assertAlmostEqual(ring[:, 0].max(), 0.0, delta=0.1)
+        self.assertAlmostEqual(ring[:, 0].min(), -1.0, delta=0.1)
+        self.assertAlmostEqual(ring[:, 1].max(), 0.4, delta=0.1)
+
+    def test_a_digit_alone_spans_its_whole_cross_section(self):
+        outline = rigging.fit_outline(
+            self._mitten(),
+            _fit(
+                "Finger1", (0.0, 0.0, 0.5), rivals=(((9.0, 0.0, 0.0), (9.0, 0.0, 1.0)),)
+            ),
+            1.0,
+        )
+        np.testing.assert_allclose(
+            sorted(outline.radii),
+            np.array((0.4, 1.0)) * rigging.CONTROL_FIT_STANDOFF,
+            atol=0.01,
+        )
+
+
+class TestOwnedBones(unittest.TestCase):
+    """The skin a control is fitted to stops at other systems' bones, by rigging.owned_bones."""
+
+    PARENTS = {
+        "Spine_Joint3": None,
+        "Strap": "Spine_Joint3",
+        "Arm_Clavicle_L": "Spine_Joint3",
+        "Arm_Upper_L": "Arm_Clavicle_L",
+        "Arm_Upper_Twist1_L": "Spine_Joint3",
+        "Arm_Hand_L": "Arm_Upper_L",
+        "Arm_Hand_Finger1_Palm_L": "Arm_Hand_L",
+        "Head_Joint1": "Spine_Joint3",
+        "Sunglasses_Joint": "Head_Joint1",
+    }
+    CLAIMED = {
+        "Spine_Joint3",
+        "Arm_Clavicle_L",
+        "Arm_Upper_L",
+        "Arm_Hand_L",
+        "Head_Joint1",
+    }
+
+    def test_a_chest_keeps_only_the_loose_bones_it_carries(self):
+        self.assertEqual(
+            rigging.owned_bones("Spine_Joint3", self.PARENTS, self.CLAIMED),
+            {"Spine_Joint3", "Strap"},
+        )
+
+    def test_a_twist_or_palm_bone_goes_with_the_limb_it_follows(self):
+        self.assertIn(
+            "Arm_Upper_Twist1_L",
+            rigging.owned_bones("Arm_Upper_L", self.PARENTS, self.CLAIMED),
+        )
+        self.assertIn(
+            "Arm_Hand_Finger1_Palm_L",
+            rigging.owned_bones("Arm_Hand_L", self.PARENTS, self.CLAIMED),
+        )
+
+
+class TestSwivel(unittest.TestCase):
+    """An accessory's swivel is a sphere across the skin it carries, by rigging.fit_swivel."""
+
+    def test_centers_on_the_skin_and_reaches_halfway_through_it(self):
+        positions, faces, weights = _tube(0.0, 0.5, column=0, columns=1)
+        skin = _skin(positions, faces, weights, {"Pocket": 0})
+        center, radius = rigging.fit_swivel(skin, _fit("Pocket", (9.0, 9.0, 9.0)), 0.0)
+        np.testing.assert_allclose(center, (0.0, 0.0, 0.5), atol=1e-9)
+        self.assertAlmostEqual(
+            radius, math.hypot(0.5, 0.5) * rigging.CONTROL_FIT_STANDOFF
+        )
+
+    def test_is_none_without_skin(self):
+        positions, faces, weights = _tube(0.0, 0.5, column=0, columns=1)
+        skin = _skin(positions, faces, weights, {"Pocket": 0})
+        self.assertIsNone(rigging.fit_swivel(skin, _fit("Belt", (0.0, 0.0, 0.0)), 0.0))
