@@ -149,6 +149,15 @@ def create_sphere_shape(name: str) -> bpy.types.Object:
     return _wire_shape(name, [(xy, True), (xz, True), (yz, True)])
 
 
+def create_swivel_shape(name: str) -> bpy.types.Object:
+    """Unit sphere drawn as two perpendicular circles, one around the bone and one along it."""
+    segment_count = 16
+    turns = [2 * math.pi * i / segment_count for i in range(segment_count)]
+    around = [(math.cos(turn), 0.0, math.sin(turn)) for turn in turns]
+    along = [(0.0, math.cos(turn), math.sin(turn)) for turn in turns]
+    return _wire_shape(name, [(around, True), (along, True)])
+
+
 def create_ball_shape(name: str) -> bpy.types.Object:
     """Smooth unit sphere with faces, which Blender draws solid in the bone's color."""
     mesh_builder = bmesh.new()
@@ -396,6 +405,7 @@ PRESETS: dict[str, tuple[str, Callable[[str], bpy.types.Object]]] = {
     "box": ("Box", create_box_shape),
     "diamond": ("Diamond", create_diamond_shape),
     "sphere": ("Sphere", create_sphere_shape),
+    "swivel": ("Swivel", create_swivel_shape),
     "square": ("Square", create_square_shape),
     "master": ("Master", create_master_shape),
     "pelvis_hips": ("Pelvis", create_saddle_shape),
