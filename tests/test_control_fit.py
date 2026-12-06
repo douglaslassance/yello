@@ -196,20 +196,23 @@ class TestControlInfluenceBones(unittest.TestCase):
 
     def test_follows_the_bone_a_control_drives(self):
         self.assertEqual(
-            rigging.control_influence_bones(self.SYSTEMS, "Arm_Upper_Ctrl_L"), {"Arm"}
+            rigging.control_influence_bones(self.SYSTEMS, "Arm_Upper_Control_L"),
+            {"Arm"},
         )
 
     def test_reaches_the_whole_part_a_leg_control_moves(self):
         influence = rigging.control_influence_bones
-        self.assertEqual(influence(self.SYSTEMS, "Leg_IK_Ctrl_L"), {"Foot", "Toe"})
-        self.assertEqual(influence(self.SYSTEMS, "Leg_Pole_Ctrl_L"), {"UpLeg", "Leg"})
+        self.assertEqual(influence(self.SYSTEMS, "Leg_Foot_Control_L"), {"Foot", "Toe"})
         self.assertEqual(
-            influence(self.SYSTEMS, "Spine_Chest_Ctrl"), {"Spine2", "Spine3"}
+            influence(self.SYSTEMS, "Leg_Pole_Control_L"), {"UpLeg", "Leg"}
+        )
+        self.assertEqual(
+            influence(self.SYSTEMS, "Spine_Chest_Control"), {"Spine2", "Spine3"}
         )
 
     def test_is_empty_for_a_control_that_drives_nothing(self):
         self.assertEqual(
-            rigging.control_influence_bones(self.SYSTEMS, "Root_Ctrl"), set()
+            rigging.control_influence_bones(self.SYSTEMS, "Root_Control"), set()
         )
 
 
@@ -258,6 +261,13 @@ class TestMidlineControls(unittest.TestCase):
         self.assertAlmostEqual(float(z_axis @ (tail - head)), 0.0)
         x_axis = np.cross(tail - head, z_axis)
         self.assertGreater(x_axis[0], 0.0)
+
+    def test_a_midline_control_keeps_the_side_its_x_axis_leans(self):
+        _, _, z_axis = rigging.midline_axes(
+            (0.002, 0.0, 1.0), (0.0, 0.01, 0.9), (0.0, -1.0, 0.0)
+        )
+        self.assertEqual(z_axis[0], 0.0)
+        self.assertLess(z_axis[1], 0.0)
 
     def test_a_bone_across_the_midline_has_no_midline_frame(self):
         self.assertIsNone(rigging.midline_axes((-0.1, 0.0, 1.0), (0.1, 0.0, 1.0)))
@@ -319,7 +329,7 @@ class TestOwnedBones(unittest.TestCase):
         "Arm_Hand_L": "Arm_Upper_L",
         "Arm_Hand_Finger1_Palm_L": "Arm_Hand_L",
         "Head_Joint1": "Spine_Joint3",
-        "Sunglasses_Joint": "Head_Joint1",
+        "Misc_Sunglasses": "Head_Joint1",
     }
     CLAIMED = {
         "Spine_Joint3",
@@ -328,21 +338,31 @@ class TestOwnedBones(unittest.TestCase):
         "Arm_Hand_L",
         "Head_Joint1",
     }
+    INTERPOLATION = {
+        "Arm_Upper_Twist1_L": {"type": "twist", "owner": "Arm_Upper_L"},
+        "Arm_Hand_Finger1_Palm_L": {"type": "palm", "owner": "Arm_Hand_Finger1_L"},
+    }
 
     def test_a_chest_keeps_only_the_loose_bones_it_carries(self):
         self.assertEqual(
-            rigging.owned_bones("Spine_Joint3", self.PARENTS, self.CLAIMED),
+            rigging.owned_bones(
+                "Spine_Joint3", self.PARENTS, self.CLAIMED, self.INTERPOLATION
+            ),
             {"Spine_Joint3", "Strap"},
         )
 
     def test_a_twist_or_palm_bone_goes_with_the_limb_it_follows(self):
         self.assertIn(
             "Arm_Upper_Twist1_L",
-            rigging.owned_bones("Arm_Upper_L", self.PARENTS, self.CLAIMED),
+            rigging.owned_bones(
+                "Arm_Upper_L", self.PARENTS, self.CLAIMED, self.INTERPOLATION
+            ),
         )
         self.assertIn(
             "Arm_Hand_Finger1_Palm_L",
-            rigging.owned_bones("Arm_Hand_L", self.PARENTS, self.CLAIMED),
+            rigging.owned_bones(
+                "Arm_Hand_L", self.PARENTS, self.CLAIMED, self.INTERPOLATION
+            ),
         )
 
 

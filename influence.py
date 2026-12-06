@@ -1,4 +1,4 @@
-"""Tints the skin the active control moves in the control's color, on armatures that ask for it."""
+"""Tints the skin the active bone moves, a control's in its color and a deforming bone's in the theme's active bone color, on armatures that ask for it."""
 
 import bpy
 import gpu
@@ -27,11 +27,34 @@ def _mesh_weights(
     return _weights[key]
 
 
-def _active_control(skeleton: bpy.types.Object) -> bpy.types.PoseBone | None:
+def _visible(bone: bpy.types.Bone) -> bool:
+    return not bone.hide and (
+        not bone.collections
+        or any(collection.is_visible_effectively for collection in bone.collections)
+    )
+
+
+def _active_influence(
+    skeleton: bpy.types.Object,
+) -> tuple[frozenset[str], tuple[float, float, float]] | None:
+    """Return the bones whose skin the active bone moves and the color to tint it, or None when it moves none."""
     bone = skeleton.data.bones.active
-    if bone is None or bone.hide or rigging.CONTROL_SUFFIX not in bone.name:
+    if bone is None or not _visible(bone):
         return None
-    return skeleton.pose.bones.get(bone.name)
+    pose_bone = skeleton.pose.bones.get(bone.name)
+    if pose_bone is None:
+        return None
+    if rigging.CONTROL_SUFFIX in bone.name:
+        systems = rigging.load_systems(skeleton)
+        if not systems:
+            return None
+        return rigging.control_influence(skeleton, systems, bone.name), _color(
+            pose_bone
+        )
+    if bone.use_deform:
+        theme = bpy.context.preferences.themes[0].view_3d
+        return frozenset({bone.name}), tuple(theme.bone_pose_active)
+    return None
 
 
 def _color(pose_bone: bpy.types.PoseBone) -> tuple[float, float, float]:
@@ -78,14 +101,10 @@ def _draw() -> None:
         or not rigging.influence_shown(skeleton)
     ):
         return
-    control = _active_control(skeleton)
-    systems = rigging.load_systems(skeleton)
-    if control is None or not systems:
+    found = _active_influence(skeleton)
+    if found is None or not found[0]:
         return
-    owners = rigging.control_influence(skeleton, systems, control.name)
-    if not owners:
-        return
-    color = _color(control)
+    owners, color = found
     bone_names = {bone.name for bone in skeleton.data.bones}
     depsgraph = context.evaluated_depsgraph_get()
     shader = gpu.shader.from_builtin("SMOOTH_COLOR")

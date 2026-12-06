@@ -6,6 +6,7 @@ import bpy
 from .. import animation, io, misc, vertex_animation
 from ..contexts import (
     AnimationContext,
+    DeformingMappablesContext,
     ModeContext,
     MutedFcurvesContext,
     SelectionContext,
@@ -266,6 +267,7 @@ class ExportActionsOperator(bpy.types.Operator):
             AnimationContext(skeleton),
             MutedFcurvesContext(muted_fcurves),
             SelectionContext(),
+            DeformingMappablesContext(objects),
         ):
             if muted_fcurves:
                 self._hold_active_action_start(skeleton)

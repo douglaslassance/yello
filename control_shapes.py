@@ -189,6 +189,11 @@ def create_square_shape(name: str) -> bpy.types.Object:
     )
 
 
+def create_frame_shape(name: str) -> bpy.types.Object:
+    """Unit square in the XZ plane."""
+    return _wire_shape(name, [([(-1, 0, 1), (1, 0, 1), (1, 0, -1), (-1, 0, -1)], True)])
+
+
 ARC_SHAPE_SWEEP: tuple[float, float] = (math.radians(20.0), math.radians(160.0))
 
 
@@ -407,6 +412,7 @@ PRESETS: dict[str, tuple[str, Callable[[str], bpy.types.Object]]] = {
     "sphere": ("Sphere", create_sphere_shape),
     "swivel": ("Swivel", create_swivel_shape),
     "square": ("Square", create_square_shape),
+    "frame": ("Frame", create_frame_shape),
     "master": ("Master", create_master_shape),
     "pelvis_hips": ("Pelvis", create_saddle_shape),
     "hitbox": ("Hitbox", create_box_shape),

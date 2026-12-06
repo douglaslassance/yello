@@ -71,20 +71,34 @@ class YELLO_PT_rigging(Panel):
         layout = self.layout
         layout.operator("object.import_skeleton", icon="IMPORT")
         buttons = _labeled_row(layout, "Show")
+        for category, icon in (
+            (rigging.DEFORMERS_COLLECTION, "BONE_DATA"),
+            (rigging.MAPPABLES_COLLECTION, "LINKED"),
+            (rigging.INTERNALS_COLLECTION, "MODIFIER"),
+            (rigging.CONTROLS_COLLECTION, "ARMATURE_DATA"),
+        ):
+            buttons.operator(
+                "armature.toggle_bone_category",
+                text=category,
+                icon=icon,
+                depress=_armature_state(
+                    context,
+                    lambda context, category=category: rigging.category_shown(
+                        context.object, category
+                    ),
+                ),
+            ).category = category
+        buttons = _labeled_row(layout, "")
         buttons.operator(
-            "armature.toggle_deformer_visibility",
-            text="Deform",
-            icon="BONE_DATA",
-            depress=_armature_state(context, rigging.deformers_shown),
+            "armature.toggle_meshes",
+            text="Mesh",
+            icon="OUTLINER_OB_MESH",
+            depress=_armature_state(
+                context, lambda context: rigging.meshes_shown(context.object)
+            ),
         )
         buttons.operator(
-            "armature.toggle_control_rig_visibility",
-            text="Controls",
-            icon="ARMATURE_DATA",
-            depress=_armature_state(context, rigging.controls_shown),
-        )
-        buttons.operator(
-            "armature.toggle_control_influence",
+            "armature.toggle_influence",
             text="Influence",
             icon="MOD_VERTEX_WEIGHT",
             depress=_armature_state(
@@ -98,6 +112,15 @@ class YELLO_PT_rigging(Panel):
             depress=_armature_state(
                 context, lambda context: context.object.show_in_front
             ),
+        )
+        # The shading's own setting, since view3d.toggle_xray flips the bones' X-ray overlay in Pose mode.
+        shading = context.space_data.shading
+        buttons.prop(
+            shading,
+            "show_xray_wireframe" if shading.type == "WIREFRAME" else "show_xray",
+            text="X-ray",
+            icon="XRAY",
+            toggle=True,
         )
         col = layout.column(align=True)
         col.operator("pose.create_bone_aligned_object", icon="EMPTY_DATA")
@@ -126,7 +149,6 @@ class YELLO_PT_animation(Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         col = layout.column(align=True)
-        col.separator()
         col.operator("armature.cleanup_orphan_fcurves", icon="BRUSH_DATA")
         col.separator()
         col.operator("object.export_animation", icon="ONIONSKIN_ON")

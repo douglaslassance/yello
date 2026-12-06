@@ -1,8 +1,8 @@
-"""Test setup that lets rigging.py import without Blender or Ollama.
+"""Test setup that lets rigging.py import without Blender.
 
 rigging.py imports bpy, bmesh, mathutils and evaluates annotations such as
 bpy.types.Object at import time, and it reaches its siblings through relative
-imports (from . import dracula / ollama). This module installs lightweight
+imports (from . import dracula / rigorous). This module installs lightweight
 stubs for the Blender packages when they are not available and loads rigging.py
 inside a synthetic package so the relative imports resolve. Tests can then
 import the real classification and matching logic offline:
@@ -80,7 +80,7 @@ def _load_rigging():
         package.__path__ = [str(REPO_ROOT)]
         sys.modules[PACKAGE_NAME] = package
     _load_submodule("dracula")
-    _load_submodule("ollama")
+    _load_submodule("rigorous")
     return _load_submodule("rigging")
 
 

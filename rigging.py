@@ -2,10 +2,8 @@ import json
 import logging
 import math
 import re
-import urllib.error
-from collections.abc import Callable, Sequence
+from collections.abc import Collection, Sequence
 from enum import Enum
-from pathlib import Path
 from typing import Any, NamedTuple
 
 import bpy
@@ -14,236 +12,41 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-from . import dracula, ollama
+from . import dracula, rigorous
 from .control_shapes import ARC_SHAPE_SWEEP, CHEST_SHAPE_SWEEP, HEADPHONE_SHAPE_SWEEP
-
-_PROMPTS_DIR: Path = Path(__file__).parent / "prompts"
 
 SystemDict = dict[str, Any]
 BoneDataDict = dict[str, dict[str, Any]]
 
 
-def _load_prompt(filename: str) -> str:
-    return (_PROMPTS_DIR / filename).read_text(encoding="utf-8")
-
-
-def _format_hierarchy(
-    bone_names: list[str], bone_parents: dict[str, str | None]
-) -> str:
-    """Render the bone hierarchy as an indented tree, children under their parent.
-
-    Deeper indentation means further from the root, so the classifier can order
-    chains by anatomy instead of guessing from the digits in bone names (some
-    conventions number the spine from the chest down, not the pelvis up).
-    """
-    name_set = set(bone_names)
-    children: dict[str, list[str]] = {}
-    roots: list[str] = []
-    for name in bone_names:
-        parent = bone_parents.get(name)
-        if parent and parent in name_set:
-            children.setdefault(parent, []).append(name)
-        else:
-            roots.append(name)
-    lines: list[str] = []
-
-    def walk(node: str, depth: int) -> None:
-        lines.append(f"{'  ' * depth}- {node}")
-        for child in children.get(node, []):
-            walk(child, depth + 1)
-
-    for root in roots:
-        walk(root, 0)
-    return "\n".join(lines)
-
-
-def classify_bones(
-    bone_names: list[str],
-    bone_parents: dict[str, str | None] | None = None,
-) -> tuple[list[SystemDict] | None, str, str]:
-    """Ask Ollama to classify bone names into rig systems.
-
-    bone_parents maps each bone name to its parent's name (or None). When given,
-    the hierarchy is sent to the classifier so it can order chains by anatomy
-    rather than by the numbering in the names.
-
-    Returns (systems, message, raw) where systems is a list of system dicts,
-    or (None, error_message, raw).
-    """
-    bone_list = "\n".join(f"  - {n}" for n in sorted(bone_names))
-    hierarchy = (
-        _format_hierarchy(bone_names, bone_parents)
-        if bone_parents
-        else "(not provided)"
-    )
-    system = _load_prompt("classify_bones_system.md")
-    user = (
-        _load_prompt("classify_bones_user.md")
-        .replace("{bone_list}", bone_list)
-        .replace("{hierarchy}", hierarchy)
-    )
-    logger.info("classify_bones user prompt:\n%s", user)
-    try:
-        raw = ollama.chat(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ]
-        )
-        data = json.loads(raw or "{}")
-        systems = _parse_systems(data, bone_names)
-        if systems:
-            summary = []
-            for system in systems:
-                label = (
-                    f"{system['type']}.{system.get('side', system.get('name', '-'))}"
-                )
-                if system["type"] == "leg":
-                    label += f"(toe={'yes' if system.get('toe') else 'NO'})"
-                summary.append(label)
-            return systems, f"Identified: {summary}", raw
-        return None, f"Could not parse systems from Ollama response: {raw[:300]}", raw
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode(errors="replace")
-        return None, f"Ollama HTTP {exc.code}: {body[:200]}", ""
-    except Exception as exc:  # noqa: BLE001
-        return None, f"Ollama error: {exc}", ""
-
-
 def classify_skeleton(
     skeleton: bpy.types.Object,
-) -> tuple[list[SystemDict] | None, str, str]:
-    """Classify the skeleton's bones into systems, sending its hierarchy along."""
-    bones = skeleton.data.bones
-    bone_parents = {
-        bone.name: (bone.parent.name if bone.parent else None) for bone in bones
-    }
-    return classify_bones([bone.name for bone in bones], bone_parents)
+) -> tuple[list[SystemDict] | None, str]:
+    """Return the systems rigorous reads from the skeleton's bones and their parents, with what it said."""
+    bones = [
+        (bone.name, bone.parent.name if bone.parent else None)
+        for bone in skeleton.data.bones
+        if not is_rig_bone(bone)
+    ]
+    return rigorous.classify(bones, rigorous.executable())
 
 
-def _normalize_system_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    """Return a system object flattened to carry an explicit "type" field.
-
-    Some Ollama responses nest the fields under the system name as the sole key,
-    e.g. {"spine": {"vertebrae": [...]}} instead of {"type": "spine", ...}. Left
-    unflattened these carry no "type" and every system would be silently dropped.
-    """
-    if "type" in entry or len(entry) != 1:
-        return entry
-    ((only_key, only_value),) = entry.items()
-    if isinstance(only_value, dict):
-        return {"type": only_key, **only_value}
-    return entry
-
-
-def _parse_systems(
-    data: dict[str, Any], bone_names: list[str]
-) -> list[SystemDict] | None:
-    """Parse the systems array from Ollama JSON into validated dicts with resolved bone names."""
-    lookup = {n.strip().lower(): n for n in bone_names}
-
-    def resolve(v):
-        if isinstance(v, list):
-            return next((r for r in (resolve(item) for item in v) if r), None)
-        return lookup.get(v.strip().lower()) if isinstance(v, str) else None
-
-    def resolve_chain(lst):
-        if not isinstance(lst, list):
-            return []
-        return [r for r in (resolve(n) for n in lst if isinstance(n, str)) if r]
-
-    systems = []
-    for entry in data.get("systems") or []:
-        if not isinstance(entry, dict):
-            continue
-        entry = _normalize_system_entry(entry)
-        system_type = entry.get("type")
-
-        if system_type == "spine":
-            vertebrae = resolve_chain(entry.get("vertebrae"))
-            pelvis = resolve(entry.get("pelvis"))
-            if vertebrae or pelvis:
-                systems.append(
-                    {
-                        "type": "spine",
-                        "pelvis": pelvis,
-                        "vertebrae": vertebrae,
-                    }
-                )
-
-        elif system_type == "arm":
-            upper_arm = resolve(entry.get("upper_arm"))
-            forearm = resolve(entry.get("forearm"))
-            hand = resolve(entry.get("hand"))
-            if not all([upper_arm, forearm, hand]):
-                continue
-            systems.append(
-                {
-                    "type": "arm",
-                    "side": str(entry.get("side") or "L"),
-                    "parent": entry.get("parent"),
-                    "shoulder": resolve(entry.get("shoulder")),
-                    "upper_arm": upper_arm,
-                    "forearm": forearm,
-                    "hand": hand,
-                }
-            )
-
-        elif system_type == "leg":
-            upper_leg = resolve(entry.get("upper_leg"))
-            lower_leg = resolve(entry.get("lower_leg"))
-            foot = resolve(entry.get("foot"))
-            if not all([upper_leg, lower_leg, foot]):
-                continue
-            systems.append(
-                {
-                    "type": "leg",
-                    "side": str(entry.get("side") or "L"),
-                    "parent": entry.get("parent"),
-                    "upper_leg": upper_leg,
-                    "lower_leg": lower_leg,
-                    "foot": foot,
-                    "toe": resolve(entry.get("toe")),
-                }
-            )
-
-        elif system_type == "head":
-            head = resolve(entry.get("head"))
-            if not head:
-                continue
-            systems.append(
-                {
-                    "type": "head",
-                    "parent": entry.get("parent"),
-                    "neck": resolve(entry.get("neck")),
-                    "head": head,
-                }
-            )
-
-        elif system_type == "finger":
-            chain = resolve_chain(entry.get("chain"))
-            name = entry.get("name")
-            if not chain or not name:
-                continue
-            systems.append(
-                {
-                    "type": "finger",
-                    "name": str(name).lower(),
-                    "side": str(entry.get("side") or "L"),
-                    "parent": entry.get("parent"),
-                    "chain": chain,
-                }
-            )
-
-    return systems or None
-
-
-CONTROL_SUFFIX: str = "_Ctrl"
-MECHANISM_SUFFIX: str = "_Mch"
+CONTROL_SUFFIX: str = "_Control"
+OFFSET_WORD: str = "Offset"  # an internal bone holding a deform bone's frame under a control that can't take it
+DEFORMERS_COLLECTION: str = "Deformers"
+MAPPABLES_COLLECTION: str = "Mappables"
+INTERNALS_COLLECTION: str = "Internals"
+CONTROLS_COLLECTION: str = "Controls"
+BONE_CATEGORIES: tuple[str, ...] = (
+    DEFORMERS_COLLECTION,
+    MAPPABLES_COLLECTION,
+    INTERNALS_COLLECTION,
+    CONTROLS_COLLECTION,
+)
 GUIDE_SUFFIX: str = (
     "_Guide"  # unselectable bones that only draw, shown and hidden with the controls
 )
-ROOT_CONTROL: str = "Root_Ctrl"
+ROOT_CONTROL: str = "Root_Control"
 FINGER_WORDS: dict[str, str] = {
     "thumb": "Thumb",
     "index": "Finger1",
@@ -252,21 +55,13 @@ FINGER_WORDS: dict[str, str] = {
     "pinky": "Finger4",
 }
 CONTROL_RIG_CONSTRAINT_NAME: str = "Control Rig"
-RETARGET_CONSTRAINT_NAME: str = "Retarget"
-SYSTEMS_PROPERTY_NAME: str = "yello_systems"
+# The systems rigorous classified, as JSON, apart from the older name-parsed ones under yello_systems.
+SYSTEMS_PROPERTY_NAME: str = "rigorous_systems"
 CONTROL_RIG_CONTAINER_PROPERTY_NAME: str = "yello_control_rig_container"
 
 BUILD_MODE_STRICT: str = "STRICT"
 BUILD_MODE_LOOSE: str = "LOOSE"
 
-# Armature space axis each system's controls point their Z axis at. Characters face -Y.
-CONTROL_ROLL_REFERENCES: dict[str, tuple[float, float, float]] = {
-    "spine": (0.0, -1.0, 0.0),
-    "head": (0.0, -1.0, 0.0),
-    "arm": (0.0, 0.0, 1.0),
-    "finger": (0.0, 0.0, 1.0),
-    "leg": (0.0, 0.0, 1.0),
-}
 
 PELVIS_DOWN_MAX_ANGLE: float = 45.0
 FOOT_HORIZONTAL_MAX_ANGLE: float = 45.0
@@ -291,9 +86,11 @@ def apply_stored_lengths(
 
 
 def fit_bone_lengths(
-    edit_bones: bpy.types.ArmatureEditBones, scale: float = 1.0
+    edit_bones: bpy.types.ArmatureEditBones,
+    scale: float = 1.0,
+    interpolation: Collection[str] = frozenset(),
 ) -> int:
-    """Give each bone its stored length, else put its tail on the child it points at, never a twist, blend or palm bone, since glTF stores no lengths and IK reaches for the tails."""
+    """Give each bone its stored length, else put its tail on the child it points at, never one of the twist, blend or palm bones given, since glTF stores no lengths and IK reaches for the tails."""
     lengths = {edit_bone.name: edit_bone.length for edit_bone in edit_bones}
     stored = apply_stored_lengths(edit_bones, scale)
     fitted = sum(abs(edit_bones[name].length - lengths[name]) > 1e-6 for name in stored)
@@ -306,7 +103,7 @@ def fit_bone_lengths(
         aimed = [
             child
             for child in edit_bone.children
-            if not is_driven(child.name)
+            if child.name not in interpolation
             and (child.head - edit_bone.head).length > 1e-6
             and math.degrees(direction.angle(child.head - edit_bone.head))
             < AIMED_CHILD_MAX_ANGLE
@@ -373,12 +170,9 @@ def diagnose_skeleton(
 
 
 def store_systems(skeleton: bpy.types.Object, systems: list[SystemDict]) -> None:
-    """Persist the classified rig systems on the armature data as JSON.
-
-    Storing the classification lets animation retargeting reuse the rig's
-    structure without re-running the bone classifier on the target.
-    """
+    """Persist the classified rig systems on the armature data as JSON, so later tools reuse them without classifying again."""
     skeleton.data[SYSTEMS_PROPERTY_NAME] = json.dumps(systems)
+    skeleton.data.pop("yello_systems", None)
 
 
 def load_systems(skeleton: bpy.types.Object) -> list[SystemDict] | None:
@@ -390,87 +184,6 @@ def load_systems(skeleton: bpy.types.Object) -> list[SystemDict] | None:
         return json.loads(raw)
     except (ValueError, TypeError):
         return None
-
-
-def match_bones(
-    source_bone_names: list[str],
-    target_bone_names: list[str],
-) -> tuple[list[tuple[str, str]] | None, str, str]:
-    """Ask Ollama to match source bones to target bones by anatomical role.
-
-    For each armature, if control bones (containing '_Ctrl') are present
-    only those are sent to Ollama. Otherwise all bones are sent.
-
-    Returns (pairs, message, raw) where pairs is a list of (source, target)
-    tuples, or (None, error_message, raw).
-    """
-    source_controls = [n for n in source_bone_names if CONTROL_SUFFIX in n]
-    effective_source = source_controls if source_controls else source_bone_names
-
-    target_controls = [n for n in target_bone_names if CONTROL_SUFFIX in n]
-    effective_target = target_controls if target_controls else target_bone_names
-
-    source_list = "\n".join(f"  - {name}" for name in sorted(effective_source))
-    target_list = "\n".join(f"  - {name}" for name in sorted(effective_target))
-
-    system = _load_prompt("match_bones_system.md")
-    user = (
-        _load_prompt("match_bones_user.md")
-        .replace("{source_bone_list}", source_list)
-        .replace("{target_bone_list}", target_list)
-    )
-    logger.info("match_bones user prompt:\n%s", user)
-    try:
-        raw = ollama.chat(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ]
-        )
-        data = json.loads(raw or "{}")
-        pairs = _parse_bone_pairs(data, effective_source, effective_target)
-        if pairs:
-            return pairs, f"Matched {len(pairs)} bone pairs", raw
-        return (
-            None,
-            f"Could not parse bone pairs from Ollama response: {raw[:300]}",
-            raw,
-        )
-    except urllib.error.HTTPError as exception:
-        body = exception.read().decode(errors="replace")
-        return None, f"Ollama HTTP {exception.code}: {body[:200]}", ""
-    except Exception as exception:  # noqa: BLE001
-        return None, f"Ollama error: {exception}", ""
-
-
-def _parse_bone_pairs(
-    data: dict[str, Any],
-    source_bone_names: list[str],
-    target_bone_names: list[str],
-) -> list[tuple[str, str]] | None:
-    """Parse the pairs array from Ollama JSON, validating against actual bone names."""
-    source_lookup = {name.strip().lower(): name for name in source_bone_names}
-    target_lookup = {name.strip().lower(): name for name in target_bone_names}
-
-    pairs: list[tuple[str, str]] = []
-    for entry in data.get("pairs") or []:
-        if not isinstance(entry, dict):
-            continue
-        source_raw = entry.get("source")
-        target_raw = entry.get("target")
-        if not isinstance(source_raw, str) or not isinstance(target_raw, str):
-            continue
-        source_resolved = source_lookup.get(source_raw.strip().lower())
-        target_resolved = target_lookup.get(target_raw.strip().lower())
-        if source_resolved and target_resolved:
-            pairs.append((source_resolved, target_resolved))
-        else:
-            if not source_resolved:
-                logger.warning("Ollama returned unknown source bone: %r", source_raw)
-            if not target_resolved:
-                logger.warning("Ollama returned unknown target bone: %r", target_raw)
-
-    return pairs or None
 
 
 def extract_bone_names(systems: list[SystemDict]) -> set[str]:
@@ -496,6 +209,8 @@ def extract_bone_names(systems: list[SystemDict]) -> set[str]:
                     names.add(system[key])
         elif system_type in ("finger", "chain"):
             names.update(system.get("chain") or [])
+        elif system_type == "misc":
+            names.update(part["bone"] for part in system.get("parts") or [])
     return names
 
 
@@ -583,21 +298,18 @@ def _new_control_bone(
     edit_bones: bpy.types.ArmatureEditBones,
     name: str,
     bone: dict[str, Any],
-    system_type: str,
     parent: bpy.types.EditBone | None = None,
     connect: bool = False,
 ) -> bpy.types.EditBone:
-    """Create a control along a deform bone, rolled to its system's reference axis instead of the deform roll."""
-    edit_bone = _new_edit_bone(
-        edit_bones, name, bone["head"], bone["tail"], 0.0, parent, connect
+    """Create a control in the frame of the deform bone it moves, so the bone can follow it without a driver between them."""
+    return _new_edit_bone(
+        edit_bones, name, bone["head"], bone["tail"], bone["roll"], parent, connect
     )
-    edit_bone.align_roll(mathutils.Vector(CONTROL_ROLL_REFERENCES[system_type]))
-    return edit_bone
 
 
 def _square_to_midline(edit_bone: bpy.types.EditBone) -> None:
-    """Move a control onto X = 0 and roll its X axis to the character's left, so its shape mirrors onto itself."""
-    found = midline_axes(edit_bone.head, edit_bone.tail)
+    """Move a control onto X = 0 and roll its X axis square to the midline on the side it leans, so its shape mirrors onto itself."""
+    found = midline_axes(edit_bone.head, edit_bone.tail, edit_bone.z_axis)
     if found is None:
         return
     head, tail, z_axis = found
@@ -616,9 +328,55 @@ def pole_guide_name(side: str) -> str:
     return f"Leg_Pole{GUIDE_SUFFIX}_{side}"
 
 
-def mechanism_name(control_name: str) -> str:
-    """Return the name of the hidden bone that carries a control's deform bone frame."""
-    return control_name.replace(CONTROL_SUFFIX, MECHANISM_SUFFIX)
+def in_collection(bone: bpy.types.Bone | bpy.types.EditBone, name: str) -> bool:
+    """Return whether a bone belongs to the named bone collection."""
+    return any(collection.name == name for collection in bone.collections)
+
+
+def is_internal(bone: bpy.types.Bone | bpy.types.EditBone) -> bool:
+    """Return whether a bone is one of the control rig's hidden bones, carrying the controls' motion to the skeleton."""
+    # Rigs built before the Internals collection named these bones `_Driver`.
+    return in_collection(bone, INTERNALS_COLLECTION) or "_Driver" in bone.name
+
+
+def is_rig_bone(bone: bpy.types.Bone | bpy.types.EditBone) -> bool:
+    """Return whether a bone belongs to the control rig rather than the skeleton."""
+    return shown_with_controls(bone.name) or is_internal(bone)
+
+
+def offset_name(bone_name: str) -> str:
+    """Return the internal bone holding a deform bone's frame under its control, `Arm_Upper_Offset_L` for `Arm_Upper_L`."""
+    base, side = re.match(r"^(.*?)(_[LR])?$", bone_name).groups()
+    return f"{base}_{OFFSET_WORD}{side or ''}"
+
+
+def ankle_name(side: str) -> str:
+    """Return the internal bone a leg's IK reaches for, in its foot's frame."""
+    return f"Leg_Ankle_{side}"
+
+
+def pole_space_name(side: str) -> str:
+    """Return the internal bone a knee's pole control hangs from, following the root or the foot."""
+    return f"Leg_Pole_{side}"
+
+
+class LegInternal(Enum):
+    """A leg's internal bones: its hip joint, and the ankle held within reach that its foot hangs from."""
+
+    SOCKET = "Socket"
+    REACH = "Reach"
+    HANG = "Hang"
+
+
+def leg_internal_name(part: LegInternal, side: str) -> str:
+    """Return the name of one of a leg's internal bones."""
+    return f"Leg_{part.value}_{side}"
+
+
+LEG_STRETCH_PROPERTY: str = "Stretch"
+SQUASH_PROPERTY: str = "Squash"
+LEG_HANG_PROPERTY: str = "Hang"
+FOLLOW_PROPERTY: str = "Follow"
 
 
 def _connected(head: mathutils.Vector, parent_tail: mathutils.Vector) -> bool:
@@ -662,7 +420,7 @@ def _assign_shape(
     pose_bone.custom_shape_wire_width = 3.0
 
 
-def _finger_ctrl_name(system: SystemDict, index: int) -> str:
+def _finger_control_name(system: SystemDict, index: int) -> str:
     """Return a finger joint's control name, numbered by role so actions transfer between hands."""
     word = FINGER_WORDS.get(system["name"], system["name"].capitalize())
     return f"Arm_Hand_{word}_Joint{index + 1}{CONTROL_SUFFIX}_{system['side']}"
@@ -676,8 +434,8 @@ def _build_spine_system(
 ) -> tuple[
     bpy.types.EditBone | None, bpy.types.EditBone, dict[str, bpy.types.EditBone]
 ]:
-    """Build Pelvis, Hips and Chest controls and return (hips, chest, deform_to_ctrl)."""
-    deform_to_ctrl = {}
+    """Build Pelvis, Hips and Chest controls and return (hips, chest, deform_to_control)."""
+    deform_to_control = {}
     pelvis_edit_bone = None
     hips_edit_bone = None
 
@@ -689,23 +447,18 @@ def _build_spine_system(
         bone_length = max(bone_len, 0.05)
         pelvis_edit_bone = _new_edit_bone(
             edit_bones,
-            "Spine_Pelvis_Ctrl",
+            "Spine_Pelvis_Control",
             pelvis_base,
             pelvis_base + mathutils.Vector((0.0, 0.0, bone_length)),
             0.0,
             root_edit_bone,
             False,
         )
-        hips_edit_bone = _new_edit_bone(
-            edit_bones,
-            "Spine_Hips_Ctrl",
-            pelvis_base,
-            pelvis_base + mathutils.Vector((0.0, 0.0, -max(bone_len * 0.5, 0.05))),
-            0.0,
-            pelvis_edit_bone,
-            False,
+        hips_edit_bone = _new_control_bone(
+            edit_bones, "Spine_Hips_Control", bone, pelvis_edit_bone
         )
-        deform_to_ctrl[system["pelvis"]] = pelvis_edit_bone
+        _square_to_midline(hips_edit_bone)
+        deform_to_control[system["pelvis"]] = pelvis_edit_bone
 
     chain = [n for n in (system.get("vertebrae") or []) if n in bone_data]
     chest_edit_bone = hips_edit_bone or pelvis_edit_bone or root_edit_bone
@@ -713,14 +466,13 @@ def _build_spine_system(
     if chain:
         chest_edit_bone = _new_control_bone(
             edit_bones,
-            "Spine_Chest_Ctrl",
+            "Spine_Chest_Control",
             bone_data[chain[-1]],
-            "spine",
             pelvis_edit_bone or root_edit_bone,
         )
         _square_to_midline(chest_edit_bone)
 
-    return hips_edit_bone, chest_edit_bone, deform_to_ctrl
+    return hips_edit_bone, chest_edit_bone, deform_to_control
 
 
 def _build_arm_system(
@@ -728,54 +480,50 @@ def _build_arm_system(
     system: SystemDict,
     bone_data: BoneDataDict,
     parent_edit_bone: bpy.types.EditBone,
-    deform_to_ctrl: dict[str, bpy.types.EditBone],
+    deform_to_control: dict[str, bpy.types.EditBone],
 ) -> None:
-    """Build arm FK control bones and register them in deform_to_ctrl for finger parenting."""
+    """Build arm FK control bones and register them in deform_to_control for finger parenting."""
     side = system["side"]
     arm_root = parent_edit_bone
 
     if system.get("shoulder") and system["shoulder"] in bone_data:
         shoulder_edit_bone = _new_control_bone(
             edit_bones,
-            f"Arm_Shoulder_Ctrl_{side}",
+            f"Arm_Shoulder_Control_{side}",
             bone_data[system["shoulder"]],
-            "arm",
             parent_edit_bone,
         )
-        deform_to_ctrl[system["shoulder"]] = shoulder_edit_bone
+        deform_to_control[system["shoulder"]] = shoulder_edit_bone
         arm_root = shoulder_edit_bone
 
     upper_arm_bone = bone_data[system["upper_arm"]]
     upper_arm_edit_bone = _new_control_bone(
         edit_bones,
-        f"Arm_Upper_Ctrl_{side}",
+        f"Arm_Upper_Control_{side}",
         upper_arm_bone,
-        "arm",
         arm_root,
     )
-    deform_to_ctrl[system["upper_arm"]] = upper_arm_edit_bone
+    deform_to_control[system["upper_arm"]] = upper_arm_edit_bone
 
     forearm_bone = bone_data[system["forearm"]]
     forearm_edit_bone = _new_control_bone(
         edit_bones,
-        f"Arm_Lower_Ctrl_{side}",
+        f"Arm_Lower_Control_{side}",
         forearm_bone,
-        "arm",
         upper_arm_edit_bone,
         _connected(forearm_bone["head"], upper_arm_bone["tail"]),
     )
-    deform_to_ctrl[system["forearm"]] = forearm_edit_bone
+    deform_to_control[system["forearm"]] = forearm_edit_bone
 
     hand_bone = bone_data[system["hand"]]
     hand_edit_bone = _new_control_bone(
         edit_bones,
-        f"Arm_Hand_Ctrl_{side}",
+        f"Arm_Hand_Control_{side}",
         hand_bone,
-        "arm",
         forearm_edit_bone,
         _connected(hand_bone["head"], forearm_bone["tail"]),
     )
-    deform_to_ctrl[system["hand"]] = hand_edit_bone
+    deform_to_control[system["hand"]] = hand_edit_bone
 
 
 def _build_leg_system(
@@ -786,8 +534,11 @@ def _build_leg_system(
 ) -> None:
     """Build leg IK control bones with a reverse-foot roll pivot chain.
 
-    Leg_IK (master), Leg_Pole, and all foot pivots are parented to Root.
-    The reverse foot pivot chain ends at Leg_Foot which is the actual leg IK target.
+    Leg_Foot (master) is parented to Root, and the pole hangs from Leg_Pole, which follows Root, the foot or a blend of them.
+    The foot pivots hang from Leg_Foot through Leg_Reach and Leg_Hang, which hold
+    the ankle within the leg's reach and turn the foot down once it lifts.
+    The reverse foot pivot chain ends at Leg_Ankle, the leg's IK target in the foot's frame,
+    which bends the deform thigh and shin.
     """
     side = system["side"]
     root_edit_bone = edit_bones.get(ROOT_CONTROL)
@@ -810,40 +561,64 @@ def _build_leg_system(
     foot_horiz_tail = foot_bone["head"] - foot_dir_horiz * foot_len
     leg_target_edit_bone = _new_edit_bone(
         edit_bones,
-        f"Leg_IK_Ctrl_{side}",
+        f"Leg_Foot_Control_{side}",
         foot_bone["head"],
         foot_horiz_tail,
         0.0,
         root_edit_bone,
     )
-    ball_edit_bone = _new_edit_bone(
+    reach_edit_bone = _new_edit_bone(
         edit_bones,
-        f"Leg_Roll_Ctrl_{side}",
-        ball_pos,
-        ball_pos + pivot_up,
+        leg_internal_name(LegInternal.REACH, side),
+        foot_bone["head"],
+        foot_horiz_tail,
         0.0,
         leg_target_edit_bone,
     )
-    _new_control_bone(
-        edit_bones, f"Leg_Foot_Ctrl_{side}", foot_bone, "leg", ball_edit_bone
+    hang_edit_bone = _new_edit_bone(
+        edit_bones,
+        leg_internal_name(LegInternal.HANG, side),
+        foot_bone["head"],
+        foot_horiz_tail,
+        0.0,
+        reach_edit_bone,
     )
+    ball_edit_bone = _new_edit_bone(
+        edit_bones,
+        f"Leg_Roll_Control_{side}",
+        ball_pos,
+        ball_pos + pivot_up,
+        0.0,
+        hang_edit_bone,
+    )
+    _new_control_bone(edit_bones, ankle_name(side), foot_bone, ball_edit_bone)
 
     if has_toe:
         _new_control_bone(
-            edit_bones, f"Leg_Ball_Ctrl_{side}", toe_bone, "leg", leg_target_edit_bone
+            edit_bones, f"Leg_Ball_Control_{side}", toe_bone, hang_edit_bone
         )
+
+    deform_upper_edit_bone = edit_bones.get(system["upper_leg"])
+    _new_edit_bone(
+        edit_bones,
+        leg_internal_name(LegInternal.SOCKET, side),
+        upper_leg_bone["head"],
+        upper_leg_bone["tail"],
+        upper_leg_bone["roll"],
+        (deform_upper_edit_bone.parent if deform_upper_edit_bone else None)
+        or root_edit_bone,
+    )
 
     pole = _calc_pole_pos(
         upper_leg_bone["head"], upper_leg_bone["tail"], lower_leg_bone["tail"]
     )
-    pole_name = f"Leg_Pole_Ctrl_{side}"
+    pole_name = f"Leg_Pole_Control_{side}"
     pole_parent = _new_edit_bone(
         edit_bones,
-        mechanism_name(pole_name),
+        pole_space_name(side),
         pole,
         pole + mathutils.Vector((0.0, 0.01, 0.0)),
         0.0,
-        root_edit_bone,
     )
     _new_edit_bone(
         edit_bones,
@@ -869,24 +644,13 @@ def _build_head_system(
     bone_data: BoneDataDict,
     parent_edit_bone: bpy.types.EditBone,
 ) -> None:
-    """Build neck and head FK control bones."""
-    neck_edit_bone = None
-    if system.get("neck") and system["neck"] in bone_data:
-        neck_edit_bone = _new_control_bone(
-            edit_bones,
-            "Head_Neck_Ctrl",
-            bone_data[system["neck"]],
-            "head",
-            parent_edit_bone,
-        )
-        _square_to_midline(neck_edit_bone)
+    """Build the head control, which the neck reaches for."""
     if system["head"] in bone_data:
         head_edit_bone = _new_control_bone(
             edit_bones,
-            "Head_Ctrl",
+            "Head_Control",
             bone_data[system["head"]],
-            "head",
-            neck_edit_bone or parent_edit_bone,
+            parent_edit_bone,
         )
         _square_to_midline(head_edit_bone)
 
@@ -905,21 +669,12 @@ def _build_finger_system(
         bone = bone_data[bone_name]
         control_edit_bone = _new_control_bone(
             edit_bones,
-            _finger_ctrl_name(system, i),
+            _finger_control_name(system, i),
             bone,
-            "finger",
             prev_edit_bone,
             prev_bone is not None and _connected(bone["head"], prev_bone["tail"]),
         )
         prev_edit_bone, prev_bone = control_edit_bone, bone
-
-
-def _chain_roll_reference(direction: mathutils.Vector) -> mathutils.Vector:
-    """Return the axis a chain's controls point their Z at, the character's front unless the chain starts out pointing front or back, then up."""
-    front = mathutils.Vector((0.0, -1.0, 0.0))
-    if abs(direction.normalized().dot(front)) > math.cos(math.radians(45.0)):
-        return mathutils.Vector((0.0, 0.0, 1.0))
-    return front
 
 
 def _build_chain_system(
@@ -931,8 +686,6 @@ def _build_chain_system(
     chain = [name for name in system.get("chain") or [] if name in bone_data]
     if not chain:
         return
-    root = bone_data[chain[0]]
-    reference = _chain_roll_reference(root["tail"] - root["head"])
     midline = not system.get("side") and all(
         on_midline(
             bone_data[name]["head"],
@@ -944,17 +697,14 @@ def _build_chain_system(
     previous_edit_bone, previous_bone = None, None
     for bone_name in chain:
         bone = bone_data[bone_name]
-        edit_bone = _new_edit_bone(
+        edit_bone = _new_control_bone(
             edit_bones,
             chain_control_name(bone_name),
-            bone["head"],
-            bone["tail"],
-            0.0,
+            bone,
             previous_edit_bone,
             previous_bone is not None
             and _connected(bone["head"], previous_bone["tail"]),
         )
-        edit_bone.align_roll(reference)
         if midline:
             _square_to_midline(edit_bone)
         previous_edit_bone, previous_bone = edit_bone, bone
@@ -967,27 +717,26 @@ def _followed_bones(system: SystemDict) -> list[tuple[str, str]]:
     pairs = []
     if system_type == "spine":
         vertebrae = system.get("vertebrae") or []
-        pairs = [("Spine_Chest_Ctrl", vertebrae[-1] if vertebrae else None)]
+        pairs = [("Spine_Chest_Control", vertebrae[-1] if vertebrae else None)]
     elif system_type == "arm":
         pairs = [
-            (f"Arm_Shoulder_Ctrl_{side}", system.get("shoulder")),
-            (f"Arm_Upper_Ctrl_{side}", system.get("upper_arm")),
-            (f"Arm_Lower_Ctrl_{side}", system.get("forearm")),
-            (f"Arm_Hand_Ctrl_{side}", system.get("hand")),
+            (f"Arm_Shoulder_Control_{side}", system.get("shoulder")),
+            (f"Arm_Upper_Control_{side}", system.get("upper_arm")),
+            (f"Arm_Lower_Control_{side}", system.get("forearm")),
+            (f"Arm_Hand_Control_{side}", system.get("hand")),
         ]
     elif system_type == "leg":
         pairs = [
-            (f"Leg_Foot_Ctrl_{side}", system.get("foot")),
-            (f"Leg_Ball_Ctrl_{side}", system.get("toe")),
+            (ankle_name(side), system.get("foot")),
+            (f"Leg_Ball_Control_{side}", system.get("toe")),
         ]
     elif system_type == "head":
         pairs = [
-            ("Head_Neck_Ctrl", system.get("neck")),
-            ("Head_Ctrl", system.get("head")),
+            ("Head_Control", system.get("head")),
         ]
     elif system_type == "finger":
         pairs = [
-            (_finger_ctrl_name(system, i), bone_name)
+            (_finger_control_name(system, i), bone_name)
             for i, bone_name in enumerate(system.get("chain") or [])
         ]
     elif system_type == "chain":
@@ -998,177 +747,128 @@ def _followed_bones(system: SystemDict) -> list[tuple[str, str]]:
     return [(control, bone) for control, bone in pairs if bone]
 
 
-def palm_name(first_joint: str) -> str:
-    """Return the name of the palm bone that reaches for a digit's first joint, as the rigorous spec writes it."""
-    words = first_joint.split("_")
-    last = len(words) - 1 - (words[-1] in ("L", "R"))
-    if words[last].startswith("Joint"):
-        words[last] = "Palm"
-    else:
-        words.insert(last + 1, "Palm")
-    return "_".join(words)
-
-
 def _palms(systems: list[SystemDict]) -> list[tuple[str, str, str]]:
-    """Return (palm, first joint, first control) for every digit, whether or not the skeleton has its palm."""
+    """Return (palm, first joint, first control) for every digit rigorous gives a palm."""
     return [
-        (palm_name(chain[0]), chain[0], _finger_ctrl_name(system, 0))
+        (entry["bone"], entry["follows"], _finger_control_name(system, 0))
         for system in systems
-        if system.get("type") == "finger" and (chain := system.get("chain"))
+        if system.get("type") == "finger"
+        for entry in system.get("interpolation") or []
+        if entry["type"] == "palm"
     ]
 
 
-PALM_BONE = re.compile(r"_Palm(_[LR])?$")
-DRIVEN_BONE = re.compile(
-    r"^(?P<owner>.+)_(?P<word>Twist|Blend)(?P<number>\d*)(?P<side>_[LR])?$"
-)
+def interpolation_bones(systems: list[SystemDict]) -> dict[str, SystemDict]:
+    """Return each twist, blend and palm bone the systems list by name, a hand's or foot's blend marked as its limb's end."""
+    found = {}
+    for system in systems:
+        ends = {system.get("hand"), system.get("foot")} - {None}
+        for entry in system.get("interpolation") or []:
+            end = entry["type"] == "blend" and entry["owner"] in ends
+            found[entry["bone"]] = {**entry, "end": end}
+    return found
 
 
-def driven_bone(name: str) -> tuple[str, str, int] | None:
-    """Return the bone a rigorous twist or blend bone follows, its word and its number, or None for any other bone."""
-    match = DRIVEN_BONE.match(name)
-    if match is None:
-        return None
-    owner = match["owner"] + (match["side"] or "")
-    return owner, match["word"], int(match["number"] or 1)
+def unmapped_bones(bones: Sequence, systems: list[SystemDict] | None) -> set[str]:
+    """Return the bones retargeting never maps, the twist, blend, palm and Misc bones, with any end joint left under one."""
+    systems = systems or []
+    unmapped = set(interpolation_bones(systems)) | misc_bones(systems)
+    claimed = extract_bone_names(systems)
+    for bone in bones:
+        if (
+            bone.parent is not None
+            and bone.parent.name in unmapped
+            and not bone.children
+            and bone.name not in claimed
+            and not is_rig_bone(bone)
+        ):
+            unmapped.add(bone.name)
+    return unmapped
 
 
-def is_driven(name: str) -> bool:
-    """Return whether a bone is a rigorous twist, blend or palm bone, which follows the limb rather than leading it."""
-    return driven_bone(name) is not None or PALM_BONE.search(name) is not None
+def misc_bones(systems: list[SystemDict]) -> set[str]:
+    """Return the bones of the Misc system's parts."""
+    return {
+        part["bone"]
+        for system in systems
+        if system.get("type") == "misc"
+        for part in system.get("parts") or []
+    }
 
 
-def interpolation_bone(name: str) -> bool:
-    """Return whether a bone belongs to rigorous's twist, blend and palm bones, a twist chain's end joint included."""
-    return is_driven(re.sub(r"_End(?=_[LR]$|$)", "", name))
-
-
-SEGMENT_WORDS: frozenset[str] = frozenset({"Upper", "Lower"})
-
-
-def limb_end_of_blend(name: str) -> str | None:
-    """Return the hand or foot a wrist or ankle blend bone follows, or None for any other bone."""
-    found = driven_bone(name)
-    if found is None or found[1] != "Blend" or segment_word(found[0]) in SEGMENT_WORDS:
-        return None
-    return found[0]
-
-
-def blend_mechanism_names(blend: str) -> tuple[str, str]:
-    """Return the hidden bones that turn a wrist or ankle blend about its limb, the one it copies and the one it aims at."""
-    base, side = re.match(r"^(.*?)(_[LR])?$", blend).groups()
-    side = side or ""
-    return f"{base}{MECHANISM_SUFFIX}{side}", f"{base}_Aim{MECHANISM_SUFFIX}{side}"
-
-
-def segment_word(owner: str) -> str:
-    """Return the part a limb bone plays, `Upper` for `Arm_Upper_L` or `Leg2_Upper2_R`."""
-    words = [word for word in owner.split("_") if word not in ("L", "R")]
-    return words[-1].rstrip("0123456789")
-
-
-def twist_share(number: int, count: int) -> float:
-    """Return how far along its segment the `number`th of `count` twist bones takes the twist, as rigorous keys it."""
-    return (number - 0.5) / count
-
-
-def twist_step(number: int, count: int, upper: bool) -> float:
-    """Return how far the `number`th of `count` chained twist bones turns past the bone it hangs from, an upper segment's first turning back against the segment's own twist."""
-    above = (1.0 if upper else 0.0) if number == 1 else twist_share(number - 1, count)
-    return twist_share(number, count) - above
-
-
-def blend_twist(segment: str, twists: int) -> float:
-    """Return the share of its bone's twist a blend bone takes, `twists` counting the twist bones of the segment meeting its joint, an elbow's or knee's half of its lower segment's."""
-    if twists == 0 or segment == "Lower":
-        return 0.5
-    quarter = 0.25 / twists
-    return quarter if segment == "Upper" else 1.0 - quarter
-
-
-RESERVED_SYSTEMS: frozenset[str] = frozenset({"Spine", "Head", "Arm", "Leg", "Root"})
-CHAIN_JOINT = re.compile(
-    r"^(?P<system>(?P<word>[A-Z][a-z]+)(?:[1-9]\d*)?)_Joint(?P<number>[1-9]\d*)?(?:_(?P<side>[LR]))?$"
-)
-
-
-def chain_joint(name: str) -> tuple[str, str | None, int] | None:
-    """Return the system, side and number of a rigorous chain's joint, like `Tail_Joint2`, or None for any other bone."""
-    match = CHAIN_JOINT.match(name)
-    if match is None or match["word"] in RESERVED_SYSTEMS or "hitbox" in name.lower():
-        return None
-    return match["system"], match["side"], int(match["number"] or 1)
-
-
-def find_chains(
-    parents: dict[str, str | None], claimed: set[str] = frozenset()
-) -> list[SystemDict]:
-    """Return a chain system for each chain the bone names spell out, its joints from the root and the bone it hangs from."""
-    joints: dict[tuple[str, str], list[tuple[int, str]]] = {}
-    for name in parents:
-        found = chain_joint(name)
-        if found is not None and name not in claimed:
-            system, side, number = found
-            joints.setdefault((system, side or ""), []).append((number, name))
-    chains = []
-    for (system, side), numbered in sorted(joints.items()):
-        chain = [name for _, name in sorted(numbered)]
-        chains.append(
+def buildable(systems: list[SystemDict]) -> list[SystemDict]:
+    """Return the systems with each Misc part as a chain of one joint, which is how its control is built."""
+    built = []
+    for system in systems:
+        if system.get("type") != "misc":
+            built.append(system)
+            continue
+        built.extend(
             {
                 "type": "chain",
-                "name": system,
-                "side": side or None,
-                "parent": parents.get(chain[0]),
-                "chain": chain,
+                "side": part.get("side"),
+                "parent": part.get("parent"),
+                "chain": [part["bone"]],
             }
+            for part in system.get("parts") or []
         )
-    return chains
+    return built
 
 
-def with_chains(
-    systems: list[SystemDict], skeleton: bpy.types.Object
-) -> list[SystemDict]:
-    """Return the systems with a chain system for each chain the skeleton's names spell out, in place of any found before."""
-    kept = [system for system in systems if system.get("type") != "chain"]
-    parents = {
-        bone.name: bone.parent.name if bone.parent else None
-        for bone in skeleton.data.bones
-    }
-    return kept + find_chains(parents, extract_bone_names(kept))
+def blend_internal_names(blend: str) -> tuple[str, str]:
+    """Return the internal bones that turn a wrist or ankle blend about its limb, the pivot it copies and the one the pivot aims at."""
+    base, side = re.match(r"^(.*?)(_[LR])?$", blend).groups()
+    return f"{base}_Pivot{side or ''}", f"{base}_Aim{side or ''}"
 
 
 def chain_control_name(bone_name: str) -> str:
-    """Return the control of a chain's joint, `Pocket_Joint_Ctrl_L` for `Pocket_Joint_L`."""
+    """Return the control of a chain's joint or a Misc part, `Misc_Pocket_Control_L` for `Misc_Pocket_L`."""
     base, side = re.match(r"^(.*?)(_[LR])?$", bone_name).groups()
     return f"{base}{CONTROL_SUFFIX}{side or ''}"
 
 
-def _followed(name: str, parents: dict[str, str | None]) -> str | None:
-    """Return the bone a twist or blend bone follows, else the bone's parent."""
-    found = driven_bone(name)
-    return found[0] if found and found[0] in parents else parents.get(name)
+def _followed(
+    name: str, parents: dict[str, str | None], interpolation: dict[str, SystemDict]
+) -> str | None:
+    """Return the bone a twist or blend bone belongs to, else the bone's parent."""
+    entry = interpolation.get(name)
+    if entry and entry["type"] != "palm" and entry["owner"] in parents:
+        return entry["owner"]
+    return parents.get(name)
 
 
-def followed_limb(name: str | None, parents: dict[str, str | None]) -> str | None:
-    """Return the bone a bone moves with, the one a twist or blend bone follows and the hand a palm hangs from, or the bone itself."""
+def followed_limb(
+    name: str | None,
+    parents: dict[str, str | None],
+    interpolation: dict[str, SystemDict],
+) -> str | None:
+    """Return the bone a bone moves with, the one a twist or blend bone belongs to and the hand a palm hangs from, or the bone itself."""
     seen = set()
-    while name is not None and is_driven(name) and name not in seen:
+    while name is not None and name in interpolation and name not in seen:
         seen.add(name)
-        name = _followed(name, parents)
+        name = _followed(name, parents, interpolation)
     return name
 
 
-def _anchor(name: str, parents: dict[str, str | None], claimed: set[str]) -> str | None:
+def _anchor(
+    name: str,
+    parents: dict[str, str | None],
+    claimed: set[str],
+    interpolation: dict[str, SystemDict],
+) -> str | None:
     """Return the claimed bone an unclaimed bone's skin goes with, reached through the bones each one follows."""
     seen = set()
     while name is not None and name not in claimed and name not in seen:
         seen.add(name)
-        name = _followed(name, parents)
+        name = _followed(name, parents, interpolation)
     return name
 
 
 def owned_bones(
-    bone_name: str, parents: dict[str, str | None], claimed: set[str]
+    bone_name: str,
+    parents: dict[str, str | None],
+    claimed: set[str],
+    interpolation: dict[str, SystemDict],
 ) -> set[str]:
     """Return the bone and the bones no system claims whose skin goes with it, never reaching past another claimed bone."""
     if bone_name not in parents:
@@ -1177,22 +877,28 @@ def owned_bones(
     return {bone_name} | {
         name
         for name in parents
-        if name not in claimed and _anchor(name, parents, claimed) == bone_name
+        if name not in claimed
+        and _anchor(name, parents, claimed, interpolation) == bone_name
     }
 
 
 def midline_axes(
-    head: Sequence[float], tail: Sequence[float]
+    head: Sequence[float],
+    tail: Sequence[float],
+    z_axis: Sequence[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Return a midline control's head, tail and Z axis on X = 0, rolled so its X axis is the character's left, or None for a bone across the midline."""
+    """Return a midline control's head, tail and Z axis on X = 0, its X axis to the character's left or, given its Z axis, square to the midline on the side it leans, or None for a bone across the midline."""
     head = np.array(head, dtype=float)
     tail = np.array(tail, dtype=float)
     head[0] = tail[0] = 0.0
     along = tail - head
     if np.linalg.norm(along) < 1e-6:
         return None
-    z_axis = np.cross((1.0, 0.0, 0.0), along)
-    return head, tail, z_axis / np.linalg.norm(z_axis)
+    squared = np.cross((1.0, 0.0, 0.0), along)
+    squared /= np.linalg.norm(squared)
+    if z_axis is not None and float(np.dot(squared, z_axis)) < 0.0:
+        squared = -squared
+    return head, tail, squared
 
 
 def on_midline(head: Sequence[float], tail: Sequence[float], tolerance: float) -> bool:
@@ -1202,11 +908,12 @@ def on_midline(head: Sequence[float], tail: Sequence[float], tolerance: float) -
 
 def _driven_deform_bones(systems: list[SystemDict]) -> dict[str, str]:
     """Return each control mapped to the deform bone it drives through Copy Transforms."""
+    systems = buildable(systems)
     driven = {}
     for system in systems:
         if system["type"] == "spine":
             if system.get("pelvis"):
-                driven["Spine_Hips_Ctrl"] = system["pelvis"]
+                driven["Spine_Hips_Control"] = system["pelvis"]
         else:
             driven.update(_followed_bones(system))
     return driven
@@ -1218,7 +925,8 @@ def build_control_bones(
     bone_data: BoneDataDict,
     mode: str = BUILD_MODE_STRICT,
 ) -> None:
-    """Build the controls, give each driven deform bone the control's frame (strict) or an offset bone (loose), end each palm on its digit and lay each wrist and ankle blend's hidden bones along its limb."""
+    """Build the controls in their deform bones' frames, bridge a control that can't take its bone's frame with the bone's own roll (strict) or a driver (loose), end each palm on its digit and lay each wrist and ankle blend's hidden bones along its limb."""
+    systems = buildable(systems)
     edit_bones = armature_data.edit_bones
     root_edit_bone = _new_edit_bone(
         edit_bones,
@@ -1230,11 +938,11 @@ def build_control_bones(
 
     hips_edit_bone = None
     chest_edit_bone = root_edit_bone
-    deform_to_ctrl = {}
+    deform_to_control = {}
 
     for system in systems:
         if system["type"] == "spine":
-            hips_edit_bone, chest_edit_bone, deform_to_ctrl = _build_spine_system(
+            hips_edit_bone, chest_edit_bone, deform_to_control = _build_spine_system(
                 edit_bones, system, bone_data, root_edit_bone
             )
             break
@@ -1243,12 +951,12 @@ def build_control_bones(
         system_type = system["type"]
         if system_type == "arm":
             _build_arm_system(
-                edit_bones, system, bone_data, chest_edit_bone, deform_to_ctrl
+                edit_bones, system, bone_data, chest_edit_bone, deform_to_control
             )
         elif system_type == "leg":
             parent_edit_bone = (
                 hips_edit_bone
-                or deform_to_ctrl.get(system.get("parent"))
+                or deform_to_control.get(system.get("parent"))
                 or chest_edit_bone
             )
             _build_leg_system(edit_bones, system, bone_data, parent_edit_bone)
@@ -1258,7 +966,7 @@ def build_control_bones(
     for system in systems:
         if system["type"] == "finger":
             parent_edit_bone = (
-                deform_to_ctrl.get(system.get("parent")) or chest_edit_bone
+                deform_to_control.get(system.get("parent")) or chest_edit_bone
             )
             _build_finger_system(edit_bones, system, bone_data, parent_edit_bone)
         elif system["type"] == "chain":
@@ -1270,12 +978,14 @@ def build_control_bones(
         deform_edit_bone = edit_bones.get(deform_name)
         if control_edit_bone is None or deform_edit_bone is None:
             continue
+        if _in_its_frame(control_edit_bone, deform_edit_bone):
+            continue
         if mode == BUILD_MODE_LOOSE or not _on_its_bone(
             control_edit_bone, deform_edit_bone
         ):
             _new_edit_bone(
                 edit_bones,
-                mechanism_name(control_name),
+                offset_name(deform_name),
                 deform_edit_bone.head,
                 deform_edit_bone.tail,
                 deform_edit_bone.roll,
@@ -1291,20 +1001,20 @@ def build_control_bones(
         z_axis = palm_edit_bone.z_axis.copy()
         palm_edit_bone.tail = joint_edit_bone.head
         palm_edit_bone.align_roll(z_axis)
-    for name in [edit_bone.name for edit_bone in edit_bones]:
-        end_edit_bone = edit_bones.get(limb_end_of_blend(name) or "")
+    for name, entry in interpolation_bones(systems).items():
+        end_edit_bone = edit_bones.get(entry["owner"]) if entry["end"] else None
         limb_edit_bone = end_edit_bone.parent if end_edit_bone else None
-        if limb_edit_bone is None:
+        if limb_edit_bone is None or name not in edit_bones:
             continue
         limb = end_edit_bone.head - limb_edit_bone.head
         if limb.length < 1e-6:
             continue
         tail = end_edit_bone.head + limb.normalized() * edit_bones[name].length
-        for mechanism, parent_edit_bone in zip(
-            blend_mechanism_names(name), (limb_edit_bone, end_edit_bone)
+        for driver, parent_edit_bone in zip(
+            blend_internal_names(name), (limb_edit_bone, end_edit_bone)
         ):
             _new_edit_bone(
-                edit_bones, mechanism, end_edit_bone.head, tail, 0.0, parent_edit_bone
+                edit_bones, driver, end_edit_bone.head, tail, 0.0, parent_edit_bone
             ).align_roll(limb_edit_bone.z_axis)
 
 
@@ -1317,12 +1027,22 @@ def _on_its_bone(
     )
 
 
+def _in_its_frame(
+    control_edit_bone: bpy.types.EditBone, deform_edit_bone: bpy.types.EditBone
+) -> bool:
+    """Return whether a control has the frame of the deform bone it drives, so the bone can copy it directly."""
+    return _on_its_bone(control_edit_bone, deform_edit_bone) and (
+        control_edit_bone.z_axis.angle(deform_edit_bone.z_axis, math.pi) < 1e-4
+    )
+
+
 def _parent_chains(
     edit_bones: bpy.types.ArmatureEditBones,
     systems: list[SystemDict],
     root_edit_bone: bpy.types.EditBone,
 ) -> None:
     """Hang each chain's first control from the control that moves the bone the chain hangs from, the limb a twist or blend bone follows, else from that bone."""
+    systems = buildable(systems)
     parents = {
         edit_bone.name: edit_bone.parent.name if edit_bone.parent else None
         for edit_bone in edit_bones
@@ -1330,6 +1050,7 @@ def _parent_chains(
     controls = {
         deform: control for control, deform in _driven_deform_bones(systems).items()
     }
+    interpolation = interpolation_bones(systems)
     for system in systems:
         chain = system.get("chain") or []
         if system["type"] != "chain" or not chain:
@@ -1337,7 +1058,7 @@ def _parent_chains(
         first = edit_bones.get(chain_control_name(chain[0]))
         if first is None:
             continue
-        limb = followed_limb(system.get("parent"), parents)
+        limb = followed_limb(system.get("parent"), parents, interpolation)
         parent = edit_bones.get(controls.get(limb) or limb or "")
         first.parent = parent or root_edit_bone
         first.use_connect = False
@@ -1353,7 +1074,7 @@ def collect_hitbox_bone_names(skeleton: bpy.types.Object) -> list[str]:
 
 
 def hitbox_control_name(bone_name: str) -> str:
-    """Return the control bone name for a given hitbox deform bone, Ctrl before its side."""
+    """Return the control bone name for a given hitbox deform bone, Control before its side."""
     match = re.match(r"^(.*?)([._][LRlr])$", bone_name)
     if match:
         return f"{match[1]}{CONTROL_SUFFIX}{match[2]}"
@@ -1364,7 +1085,7 @@ def build_hitbox_control_bones(
     armature_data: bpy.types.Armature,
     hitbox_bone_data: BoneDataDict,
 ) -> None:
-    """Create a Hitbox control bone for each hitbox bone, parented to Root_Ctrl."""
+    """Create a Hitbox control bone for each hitbox bone, parented to Root_Control."""
     edit_bones = armature_data.edit_bones
     world_edit_bone = edit_bones.get(ROOT_CONTROL)
     for bone_name, bone in hitbox_bone_data.items():
@@ -1420,7 +1141,7 @@ def setup_hitbox_visibility_toggle(
     skeleton: bpy.types.Object,
     hitbox_bone_names: list[str],
 ) -> None:
-    """Expose a 'Show Hitbox Control' checkbox on Root_Ctrl and drive hitbox control visibility from it."""
+    """Expose a 'Show Hitbox Control' checkbox on Root_Control and drive hitbox control visibility from it."""
     pose_bones = skeleton.pose.bones
     world_control = pose_bones.get(ROOT_CONTROL)
     if world_control is None or not hitbox_bone_names:
@@ -1458,15 +1179,18 @@ def _setup_spine_pose(
     """Pelvis, hips, and chest as purple circles."""
     pose_bones = skeleton.pose.bones
     pelvis_hips_shape = shapes.get("pelvis_hips") or shapes["circle"]
-    pelvis_name = "Spine_Pelvis_Ctrl"
+    pelvis_name = "Spine_Pelvis_Control"
     if pelvis_name in pose_bones:
         _assign_shape(pose_bones[pelvis_name], pelvis_hips_shape, (2.0, 2.0, 2.0))
         _bone_color(pose_bones[pelvis_name], dracula.PURPLE)
-    hips_name = "Spine_Hips_Ctrl"
+    hips_name = "Spine_Hips_Control"
     if hips_name in pose_bones:
-        _assign_shape(pose_bones[hips_name], pelvis_hips_shape, (3.5, -3.5, 3.5))
+        down = pose_bones[hips_name].bone.vector.z < 0.0
+        _assign_shape(
+            pose_bones[hips_name], pelvis_hips_shape, (3.5, -3.5 if down else 3.5, 3.5)
+        )
         _bone_color(pose_bones[hips_name], dracula.PURPLE)
-    chest_name = "Spine_Chest_Ctrl"
+    chest_name = "Spine_Chest_Control"
     if chest_name in pose_bones:
         _assign_shape(
             pose_bones[chest_name], shapes.get("chest") or shapes["circle"], 1.6
@@ -1483,23 +1207,31 @@ def _setup_arm_pose(
     pose_bones = skeleton.pose.bones
     side = system["side"]
     color = _side_color(side)
-    shoulder_name = f"Arm_Shoulder_Ctrl_{side}"
+    shoulder_name = f"Arm_Shoulder_Control_{side}"
     if shoulder_name in pose_bones:
         _assign_shape(
             pose_bones[shoulder_name], shapes.get("arc") or shapes["circle"], 1.2
         )
         _bone_color(pose_bones[shoulder_name], color)
     for name in (
-        f"Arm_Upper_Ctrl_{side}",
-        f"Arm_Hand_Ctrl_{side}",
+        f"Arm_Upper_Control_{side}",
+        f"Arm_Hand_Control_{side}",
     ):
         if name in pose_bones:
             _assign_shape(pose_bones[name], shapes["circle"], 0.4)
             _bone_color(pose_bones[name], color)
-    forearm_name = f"Arm_Lower_Ctrl_{side}"
+    forearm_name = f"Arm_Lower_Control_{side}"
     if forearm_name in pose_bones:
         _assign_shape(pose_bones[forearm_name], shapes["circle"], 0.3)
         _bone_color(pose_bones[forearm_name], color)
+    for name in (
+        shoulder_name,
+        f"Arm_Upper_Control_{side}",
+        forearm_name,
+        f"Arm_Hand_Control_{side}",
+    ):
+        if name in pose_bones:
+            pose_bones[name].lock_location = (True, True, True)
 
 
 def _setup_leg_pose(
@@ -1507,12 +1239,12 @@ def _setup_leg_pose(
     system: SystemDict,
     shapes: dict[str, bpy.types.Object | None],
 ) -> None:
-    """Reverse foot pivot chain, IK leg constraint, knee swivel. Mechanism bones hidden."""
+    """Reverse foot pivot chain, IK leg constraint and knee swivel."""
     pose_bones = skeleton.pose.bones
     side = system["side"]
     color = _side_color(side)
 
-    leg_target_name = f"Leg_IK_Ctrl_{side}"
+    leg_target_name = f"Leg_Foot_Control_{side}"
     if leg_target_name in pose_bones:
         _assign_shape(
             pose_bones[leg_target_name],
@@ -1520,7 +1252,7 @@ def _setup_leg_pose(
             0.1,
         )
         _bone_color(pose_bones[leg_target_name], color)
-    ball_name = f"Leg_Roll_Ctrl_{side}"
+    ball_name = f"Leg_Roll_Control_{side}"
     if ball_name in pose_bones:
         lollipop = shapes.get("lollipop")
         if lollipop is not None:
@@ -1529,13 +1261,13 @@ def _setup_leg_pose(
             _assign_shape(pose_bones[ball_name], shapes["diamond"], 0.03)
             pose_bones[ball_name].custom_shape_translation = (0.0, 0.1, 0.0)
         _bone_color(pose_bones[ball_name], color)
-    toe_name = f"Leg_Ball_Ctrl_{side}"
+    toe_name = f"Leg_Ball_Control_{side}"
     if toe_name in pose_bones:
         _assign_shape(
             pose_bones[toe_name], shapes.get("headphone") or shapes["sphere"], 0.06
         )
         _bone_color(pose_bones[toe_name], color)
-    leg_pole_name = f"Leg_Pole_Ctrl_{side}"
+    leg_pole_name = f"Leg_Pole_Control_{side}"
     if leg_pole_name in pose_bones:
         _assign_shape(
             pose_bones[leg_pole_name], shapes.get("ball") or shapes["sphere"], 0.04
@@ -1561,23 +1293,13 @@ def _setup_leg_pose(
         reach.subtarget = leg_pole_name
         reach.volume = "NO_VOLUME"
 
-    ik_target_name = f"Leg_Foot_Ctrl_{side}"
-    if ik_target_name in pose_bones:
-        pose_bones[ik_target_name].bone.hide = True
-
 
 def _setup_head_pose(
     skeleton: bpy.types.Object, shapes: dict[str, bpy.types.Object | None]
 ) -> None:
-    """Neck and head as purple circles (central controls), head slightly larger."""
+    """The head as a purple headphone, a central control."""
     pose_bones = skeleton.pose.bones
-    neck_name = "Head_Neck_Ctrl"
-    if neck_name in pose_bones:
-        _assign_shape(
-            pose_bones[neck_name], shapes.get("headphone") or shapes["circle"], 1.15
-        )
-        _bone_color(pose_bones[neck_name], dracula.PURPLE)
-    head_name = "Head_Ctrl"
+    head_name = "Head_Control"
     if head_name in pose_bones:
         _assign_shape(
             pose_bones[head_name],
@@ -1592,16 +1314,22 @@ def _setup_finger_pose(
     system: SystemDict,
     shapes: dict[str, bpy.types.Object | None],
 ) -> None:
-    """Finger FK bones colored by side: left=yellow, right=green."""
+    """Finger FK bones colored by side, only a first joint its palm stretches to free to move."""
     pose_bones = skeleton.pose.bones
     color = _side_color(system["side"])
-    for i in range(len(system.get("chain") or [])):
-        control_name = _finger_ctrl_name(system, i)
+    chain = system.get("chain") or []
+    for i in range(len(chain)):
+        control_name = _finger_control_name(system, i)
         if control_name in pose_bones:
             _assign_shape(
                 pose_bones[control_name], shapes["circle"], 0.5 if i == 0 else 0.3
             )
             _bone_color(pose_bones[control_name], color)
+            stretches = i == 0 and any(
+                entry["type"] == "palm" and entry["bone"] in pose_bones
+                for entry in system.get("interpolation") or []
+            )
+            pose_bones[control_name].lock_location = (not stretches,) * 3
 
 
 def _setup_chain_pose(
@@ -1609,14 +1337,18 @@ def _setup_chain_pose(
     system: SystemDict,
     shapes: dict[str, bpy.types.Object | None],
 ) -> None:
-    """Chain FK bones as swivels colored by side."""
+    """Chain FK bones colored by side, a lone joint as a frame around its accessory and a longer chain as swivels."""
     pose_bones = skeleton.pose.bones
     color = _side_color(system.get("side"))
-    for bone_name in system.get("chain") or []:
+    chain = system.get("chain") or []
+    shape = shapes.get("frame") if len(chain) == 1 else None
+    for bone_name in chain:
         control_name = chain_control_name(bone_name)
         if control_name in pose_bones:
             _assign_shape(
-                pose_bones[control_name], shapes.get("swivel") or shapes["sphere"], 0.3
+                pose_bones[control_name],
+                shape or shapes.get("swivel") or shapes["sphere"],
+                0.3,
             )
             _bone_color(pose_bones[control_name], color)
 
@@ -1627,6 +1359,7 @@ def setup_control_rig_pose(
     shapes: dict[str, bpy.types.Object | None],
 ) -> None:
     """Apply custom shapes, colors, and constraints to all control bones."""
+    systems = buildable(systems)
     skeleton.data.pose_position = "POSE"
     pose_bones = skeleton.pose.bones
     world_name = ROOT_CONTROL
@@ -1795,6 +1528,7 @@ class ControlShape(Enum):
     PLATES = "plates"
     LOLLIPOP = "lollipop"
     SWIVEL = "swivel"
+    FRAME = "frame"
 
 
 class ControlFit(NamedTuple):
@@ -1815,6 +1549,9 @@ class ControlFit(NamedTuple):
     rivals: tuple[
         tuple[Any, Any], ...
     ] = ()  # bones whose nearer skin the shape leaves to them, so digits fused into one mitten share it
+    seat: tuple[Any, Any] | None = (
+        None  # head and tail of the bone a framed accessory sits on
+    )
 
 
 def mesh_weights(
@@ -2034,14 +1771,17 @@ def segment_distance(
 
 
 def _owned_by(
-    skeleton: bpy.types.Object, bone_name: str, claimed: set[str]
+    skeleton: bpy.types.Object,
+    bone_name: str,
+    claimed: set[str],
+    interpolation: dict[str, SystemDict],
 ) -> set[str]:
     """Return the bone and the bones no system claims whose skin goes with it."""
     parents = {
         bone.name: bone.parent.name if bone.parent else None
         for bone in skeleton.data.bones
     }
-    return owned_bones(bone_name, parents, claimed)
+    return owned_bones(bone_name, parents, claimed, interpolation)
 
 
 def _on_midline(vector: mathutils.Vector) -> mathutils.Vector:
@@ -2052,12 +1792,18 @@ def _control_fits(
     skeleton: bpy.types.Object, systems: list[SystemDict], skin: Skin
 ) -> dict[str, ControlFit]:
     """Return where each control's shape should sit on the skin, by its role."""
+    systems = buildable(systems)
     bones = skeleton.data.bones
     claimed = extract_bone_names(systems)
+    interpolation = interpolation_bones(systems)
 
     def owned(*names: str | None) -> frozenset[str]:
         return frozenset().union(
-            *(_owned_by(skeleton, name, claimed) for name in names if name)
+            *(
+                _owned_by(skeleton, name, claimed, interpolation)
+                for name in names
+                if name
+            )
         )
 
     def ring(
@@ -2090,7 +1836,10 @@ def _control_fits(
                 hand = hand.parent
             held.setdefault(hand and hand.name, []).extend(
                 name
-                for name in (*system["chain"], palm_name(system["chain"][0]))
+                for name in (
+                    *system["chain"],
+                    *(entry["bone"] for entry in system.get("interpolation") or []),
+                )
                 if name in bones
             )
     digits = {name: names for names in held.values() for name in names}
@@ -2098,10 +1847,10 @@ def _control_fits(
         system_type = system["type"]
         if system_type == "arm":
             side = system["side"]
-            ring(f"Arm_Upper_Ctrl_{side}", (0.5, 0.6, 0.7, 0.8), system["upper_arm"])
-            ring(f"Arm_Lower_Ctrl_{side}", (0.5,), system["forearm"])
-            ring(f"Arm_Hand_Ctrl_{side}", (0.25,), system["hand"])
-            shoulder = bones.get(f"Arm_Shoulder_Ctrl_{side}")
+            ring(f"Arm_Upper_Control_{side}", (0.5, 0.6, 0.7, 0.8), system["upper_arm"])
+            ring(f"Arm_Lower_Control_{side}", (0.5,), system["forearm"])
+            ring(f"Arm_Hand_Control_{side}", (0.25,), system["hand"])
+            shoulder = bones.get(f"Arm_Shoulder_Control_{side}")
             if shoulder is not None and system.get("shoulder"):
                 along = shoulder.tail_local - shoulder.head_local
                 across = mathutils.Vector((along.x, along.y, 0.0))
@@ -2116,7 +1865,7 @@ def _control_fits(
                     )
         elif system_type == "leg":
             side = system["side"]
-            foot = bones.get(f"Leg_IK_Ctrl_{side}")
+            foot = bones.get(f"Leg_Foot_Control_{side}")
             if foot is not None:
                 frame = foot.matrix_local.to_3x3()
                 fits[foot.name] = ControlFit(
@@ -2127,7 +1876,7 @@ def _control_fits(
                     ControlShape.HEADPHONE,
                     span=foot.length,
                 )
-                toe = bones.get(f"Leg_Ball_Ctrl_{side}")
+                toe = bones.get(f"Leg_Ball_Control_{side}")
                 if toe is not None:
                     frame = toe.matrix_local.to_3x3()
                     ahead = -foot.matrix_local.to_3x3().col[1]
@@ -2140,7 +1889,7 @@ def _control_fits(
                         ControlShape.HEADPHONE,
                         span=foot.length,
                     )
-                roll = bones.get(f"Leg_Roll_Ctrl_{side}")
+                roll = bones.get(f"Leg_Roll_Control_{side}")
                 if roll is not None:
                     frame = roll.matrix_local.to_3x3()
                     fits[roll.name] = ControlFit(
@@ -2152,26 +1901,7 @@ def _control_fits(
                         span=foot.length,
                     )
         elif system_type == "head":
-            neck = bones.get("Head_Neck_Ctrl")
-            upper_arms = [bones.get(arm["upper_arm"]) for arm in arms]
-            upper_arms = [bone for bone in upper_arms if bone is not None]
-            if neck is not None:
-                frame = neck.matrix_local.to_3x3()
-                shoulders = (
-                    (upper_arms[0].head_local - upper_arms[-1].head_local).length / 2.0
-                    if len(upper_arms) > 1
-                    else 3.0 * neck.length
-                )
-                fits[neck.name] = ControlFit(
-                    (neck.head_local.lerp(neck.tail_local, NECK_FIT_HEIGHT),),
-                    -frame.col[2],
-                    frame.col[0],
-                    frozenset(),
-                    ControlShape.HEADPHONE,
-                    span=shoulders,
-                    mirror=True,
-                )
-            head = bones.get("Head_Ctrl")
+            head = bones.get("Head_Control")
             if head is not None:
                 frame = head.matrix_local.to_3x3()
                 fits[head.name] = ControlFit(
@@ -2189,18 +1919,29 @@ def _control_fits(
                     for name in digits.get(bone_name, ())
                     if name != bone_name
                 )
-                ring(_finger_ctrl_name(system, i), (0.5,), bone_name, rivals=rivals)
+                ring(_finger_control_name(system, i), (0.5,), bone_name, rivals=rivals)
         elif system_type == "chain":
-            for bone_name in system.get("chain") or []:
-                ring(
-                    chain_control_name(bone_name),
-                    (0.5,),
-                    bone_name,
-                    shape=ControlShape.SWIVEL,
-                )
+            chain = system.get("chain") or []
+            seat = bones.get(system.get("parent") or "")
+            for bone_name in chain:
+                if len(chain) == 1 and seat is not None:
+                    ring(
+                        chain_control_name(bone_name),
+                        (0.5,),
+                        bone_name,
+                        shape=ControlShape.FRAME,
+                        seat=(seat.head_local, seat.tail_local),
+                    )
+                else:
+                    ring(
+                        chain_control_name(bone_name),
+                        (0.5,),
+                        bone_name,
+                        shape=ControlShape.SWIVEL,
+                    )
         elif system_type == "spine":
             vertebrae = system.get("vertebrae") or []
-            chest = bones.get("Spine_Chest_Ctrl")
+            chest = bones.get("Spine_Chest_Control")
             upper_arms = [bones.get(arm["upper_arm"]) for arm in arms]
             upper_arms = [bone for bone in upper_arms if bone is not None]
             if chest is not None and upper_arms:
@@ -2235,8 +1976,8 @@ def _control_fits(
                     *(leg.get("upper_leg") for leg in legs),
                 )
                 for control, factor in (
-                    ("Spine_Pelvis_Ctrl", 1.25),
-                    ("Spine_Hips_Ctrl", 1.1),
+                    ("Spine_Pelvis_Control", 1.25),
+                    ("Spine_Hips_Control", 1.1),
                 ):
                     control_bone = bones.get(control)
                     if control_bone is None:
@@ -2527,7 +2268,6 @@ def fit_arc_to_skin(
     return True
 
 
-NECK_FIT_HEIGHT = 0.75  # fraction of the neck the headphone wraps behind, high enough to clear the shoulders
 HEADPHONE_FIT_HEIGHT = 0.3  # fraction of the way up the head the ears sit
 HEADPHONE_FIT_SLICE = 0.15  # half the thickness of the slab a headphone measures, as a fraction of its span
 
@@ -2629,40 +2369,113 @@ def fit_swivel_to_skin(
     return True
 
 
+FRAME_FACING_SHARE = 0.25  # how far off the bone it sits on, against its own size, an accessory must lie to be framed facing away rather than from the front
+FRONT: tuple[float, float, float] = (0.0, -1.0, 0.0)  # characters face -Y
+
+
+class Frame(NamedTuple):
+    """A rectangle around an accessory in armature space: its center, its axes across, out of and up the rectangle, and its half sizes."""
+
+    center: np.ndarray
+    axes: np.ndarray
+    half_sizes: tuple[float, float]
+
+
+def fit_frame(
+    skin: Skin, fit: ControlFit, bone_axes: np.ndarray, gap: float
+) -> Frame | None:
+    """Return the rectangle framing the skin a control carries as the orthographic view nearest the way it faces sees it, away from the bone it sits on or from the front when it wraps that bone, in the plane of its bone's axes that best faces that way, or None when too little is found."""
+    carried = skin.positions[skin_ownership(skin, fit.owners) > CONTROL_FIT_OWNERSHIP]
+    if len(carried) < CONTROL_FIT_MINIMUM_POINTS or fit.seat is None:
+        return None
+    low, high = carried.min(axis=0), carried.max(axis=0)
+    center = (low + high) / 2.0
+    head, tail = (np.array(point, dtype=float) for point in fit.seat)
+    seat = tail - head
+    along = np.clip(np.dot(center - head, seat) / max(np.dot(seat, seat), 1e-12), 0, 1)
+    outward = center - (head + along * seat)
+    facing = (
+        outward
+        if np.linalg.norm(outward) > FRAME_FACING_SHARE * np.max(high - low)
+        else np.array(FRONT)
+    )
+    alignments = bone_axes.T @ facing
+    index = int(np.argmax(np.abs(alignments)))
+    normal = bone_axes[:, index] * np.sign(alignments[index])
+    across = bone_axes[:, (index + 1) % 3]
+    up = np.cross(across, normal)
+    axes = np.column_stack((across, normal, up))
+    view = np.zeros(3)
+    view[int(np.argmax(np.abs(facing)))] = np.sign(facing[np.argmax(np.abs(facing))])
+    lift = (carried @ normal).max() + gap
+    seen = carried + np.outer((lift - carried @ normal) / np.dot(view, normal), view)
+    local = seen @ axes
+    low, high = local.min(axis=0), local.max(axis=0)
+    middle = (low + high) / 2.0
+    middle[1] = lift
+    return Frame(
+        axes @ middle,
+        axes,
+        ((high[0] - low[0]) / 2.0 + gap, (high[2] - low[2]) / 2.0 + gap),
+    )
+
+
+def fit_frame_to_skin(
+    pose_bone: bpy.types.PoseBone, skin: Skin, fit: ControlFit, gap: float
+) -> bool:
+    """Lay a control's rectangle around the accessory it carries, on the side it faces, or return False when too little is found."""
+    rest = pose_bone.bone.matrix_local
+    found = fit_frame(skin, fit, np.array(rest.to_3x3()), gap)
+    if found is None:
+        return False
+    half_x, half_z = _shape_half_extents(pose_bone.custom_shape)
+    pose_bone.custom_shape_translation = rest.inverted() @ mathutils.Vector(
+        found.center
+    )
+    pose_bone.custom_shape_rotation_euler = (
+        rest.to_3x3().inverted() @ mathutils.Matrix(found.axes.tolist())
+    ).to_euler()
+    pose_bone.custom_shape_scale_xyz = (
+        found.half_sizes[0] / half_x,
+        1.0,
+        found.half_sizes[1] / half_z,
+    )
+    return True
+
+
 def _build_control_to_deform_map(systems: list[SystemDict]) -> dict[str, str]:
     """Build a mapping from every control bone name to its corresponding deform bone name."""
+    systems = buildable(systems)
     mapping = {}
     for system in systems:
         system_type = system["type"]
         if system_type == "spine":
             pelvis = system.get("pelvis")
             if pelvis:
-                mapping["Spine_Pelvis_Ctrl"] = pelvis
-                mapping["Spine_Hips_Ctrl"] = pelvis
+                mapping["Spine_Pelvis_Control"] = pelvis
+                mapping["Spine_Hips_Control"] = pelvis
             vertebrae = system.get("vertebrae") or []
             if vertebrae:
-                mapping["Spine_Chest_Ctrl"] = vertebrae[-1]
+                mapping["Spine_Chest_Control"] = vertebrae[-1]
         elif system_type == "arm":
             side = system["side"]
             if system.get("shoulder"):
-                mapping[f"Arm_Shoulder_Ctrl_{side}"] = system["shoulder"]
-            mapping[f"Arm_Upper_Ctrl_{side}"] = system["upper_arm"]
-            mapping[f"Arm_Lower_Ctrl_{side}"] = system["forearm"]
-            mapping[f"Arm_Hand_Ctrl_{side}"] = system["hand"]
+                mapping[f"Arm_Shoulder_Control_{side}"] = system["shoulder"]
+            mapping[f"Arm_Upper_Control_{side}"] = system["upper_arm"]
+            mapping[f"Arm_Lower_Control_{side}"] = system["forearm"]
+            mapping[f"Arm_Hand_Control_{side}"] = system["hand"]
         elif system_type == "leg":
             side = system["side"]
-            mapping[f"Leg_IK_Ctrl_{side}"] = system["foot"]
-            mapping[f"Leg_Foot_Ctrl_{side}"] = system["foot"]
+            mapping[f"Leg_Foot_Control_{side}"] = system["foot"]
+            mapping[ankle_name(side)] = system["foot"]
             if system.get("toe"):
-                mapping[f"Leg_Roll_Ctrl_{side}"] = system["toe"]
-                mapping[f"Leg_Ball_Ctrl_{side}"] = system["toe"]
+                mapping[f"Leg_Roll_Control_{side}"] = system["toe"]
+                mapping[f"Leg_Ball_Control_{side}"] = system["toe"]
         elif system_type == "head":
-            if system.get("neck"):
-                mapping["Head_Neck_Ctrl"] = system["neck"]
-            mapping["Head_Ctrl"] = system["head"]
+            mapping["Head_Control"] = system["head"]
         elif system_type == "finger":
             for i, bone_name in enumerate(system.get("chain") or []):
-                mapping[_finger_ctrl_name(system, i)] = bone_name
+                mapping[_finger_control_name(system, i)] = bone_name
         elif system_type == "chain":
             mapping.update(_followed_bones(system))
     return mapping
@@ -2672,7 +2485,7 @@ SHOW_INFLUENCE_PROPERTY_NAME: str = "yello_show_influence"
 
 
 def influence_shown(skeleton: bpy.types.Object) -> bool:
-    """Return whether the armature tints the skin its active control moves."""
+    """Return whether the armature tints the skin its active control or deforming bone moves."""
     return bool(skeleton.data.get(SHOW_INFLUENCE_PROPERTY_NAME))
 
 
@@ -2681,13 +2494,15 @@ def control_influence_bones(systems: list[SystemDict], control_name: str) -> set
     for system in systems:
         side = system.get("side")
         if system["type"] == "leg" and control_name.endswith(f"_{side}"):
-            if control_name.startswith("Leg_Pole_Ctrl"):
+            if control_name.startswith("Leg_Pole_Control"):
                 return {system["upper_leg"], system["lower_leg"]}
             if control_name.startswith(
-                ("Leg_IK_Ctrl", "Leg_Foot_Ctrl", "Leg_Roll_Ctrl")
+                ("Leg_Foot_Control", "Leg_Ankle", "Leg_Roll_Control")
             ):
                 return {name for name in (system["foot"], system.get("toe")) if name}
-        elif system["type"] == "spine" and control_name == "Spine_Chest_Ctrl":
+        elif system["type"] == "head" and control_name == "Head_Control":
+            return {name for name in (system.get("neck"), system["head"]) if name}
+        elif system["type"] == "spine" and control_name == "Spine_Chest_Control":
             vertebrae = system.get("vertebrae") or []
             return set(vertebrae[1:] or vertebrae)
     deform = _build_control_to_deform_map(systems).get(control_name)
@@ -2699,423 +2514,135 @@ def control_influence(
 ) -> frozenset[str]:
     """Return the deform bones whose skin a control moves, with the descendants no system claims."""
     claimed = extract_bone_names(systems)
+    interpolation = interpolation_bones(systems)
     return frozenset().union(
         *(
-            _owned_by(skeleton, name, claimed)
+            _owned_by(skeleton, name, claimed, interpolation)
             for name in control_influence_bones(systems, control_name)
         )
     )
 
 
-def _rest_bone_world(
-    armature: bpy.types.Object, bone_name: str | None
-) -> tuple[mathutils.Vector, mathutils.Vector] | None:
-    """Return the rest-pose world head and tail of a bone, or None if missing."""
-    if bone_name is None:
-        return None
-    bone = armature.data.bones.get(bone_name)
-    if bone is None:
-        return None
-    matrix = armature.matrix_world
-    return matrix @ bone.head_local, matrix @ bone.tail_local
-
-
-def _measure_leg_length(
-    armature: bpy.types.Object, systems: list[SystemDict] | None
-) -> float | None:
-    """Return the rest-pose upper plus lower leg length in world units.
-
-    Leg length is a proportion-stable measure of a character's overall size,
-    used to normalize the source skeleton's scale onto the target rig.
-    """
-    for system in systems or []:
-        if system.get("type") != "leg":
-            continue
-        total = 0.0
-        for key in ("upper_leg", "lower_leg"):
-            endpoints = _rest_bone_world(armature, system.get(key))
-            if endpoints:
-                total += (endpoints[1] - endpoints[0]).length
-        if total > 0.0:
-            return total
-    return None
-
-
-def apply_armature_stored_lengths(armature: bpy.types.Object) -> int:
-    """Give an armature's bones the lengths rigorous stores on them, through edit mode, and return how many carry one."""
-    if not any(LENGTH_PROPERTY in bone for bone in armature.data.bones):
-        return 0
-    previous_active = bpy.context.view_layer.objects.active
-    bpy.context.view_layer.objects.active = armature
-    bpy.ops.object.mode_set(mode="EDIT")
-    stored = apply_stored_lengths(
-        armature.data.edit_bones, max(armature.matrix_world.to_scale())
+def collect_bones(
+    armature: bpy.types.Object,
+    internals: Sequence[str] = (),
+    systems: list[SystemDict] | None = None,
+) -> None:
+    """Sort the armature's bones into the Deformers, Mappables, Internals and Controls collections, each bone joining every one it belongs to, its systems read from the armature unless given."""
+    data = armature.data
+    bones = data.edit_bones if armature.mode == "EDIT" else data.bones
+    unmapped = unmapped_bones(
+        bones, load_systems(armature) if systems is None else systems
     )
-    bpy.ops.object.mode_set(mode="OBJECT")
-    if previous_active is not None:
-        bpy.context.view_layer.objects.active = previous_active
-    return len(stored)
-
-
-def _create_source_pole_bones(
-    source: bpy.types.Object, source_systems: list[SystemDict]
-) -> dict[str, str]:
-    """Create rest-positioned pole helper bones on the source armature.
-
-    Each helper sits at the knee's pole position and is parented to the knee
-    bone so it moves rigidly with the leg. Returns a mapping of side to bone
-    name. The source armature is deleted after retargeting, so these helpers
-    are temporary.
-    """
-    computations = {}
-    for system in source_systems:
-        if system.get("type") != "leg":
+    members: dict[str, list] = {name: [] for name in BONE_CATEGORIES}
+    for bone in bones:
+        internal = bone.name in internals or is_internal(bone)
+        control = shown_with_controls(bone.name)
+        rig = internal or control
+        if bone.use_deform and not rig:
+            members[DEFORMERS_COLLECTION].append(bone)
+        if not rig and bone.name not in unmapped:
+            members[MAPPABLES_COLLECTION].append(bone)
+        if internal:
+            members[INTERNALS_COLLECTION].append(bone)
+        if control:
+            members[CONTROLS_COLLECTION].append(bone)
+    for name, category_bones in members.items():
+        if not category_bones:
             continue
-        upper = _rest_bone_world(source, system.get("upper_leg"))
-        lower = _rest_bone_world(source, system.get("lower_leg"))
-        if not upper or not lower:
-            continue
-        pole_world = _calc_pole_pos(upper[0], lower[0], lower[1])
-        computations[system.get("side", "L")] = (pole_world, system.get("lower_leg"))
-    if not computations:
-        return {}
-
-    inverse = source.matrix_world.inverted()
-    previous_active = bpy.context.view_layer.objects.active
-    bpy.context.view_layer.objects.active = source
-    bpy.ops.object.mode_set(mode="EDIT")
-    poles = {}
-    edit_bones = source.data.edit_bones
-    for side, (pole_world, knee_bone_name) in computations.items():
-        head_local = inverse @ pole_world
-        name = f"Retarget_Pole_{side}"
-        edit_bone = edit_bones.new(name)
-        edit_bone.head = head_local
-        edit_bone.tail = head_local + mathutils.Vector((0.0, 0.0, 0.1))
-        edit_bone.use_deform = False
-        knee = edit_bones.get(knee_bone_name)
-        if knee is not None:
-            edit_bone.parent = knee
-        poles[side] = name
-    bpy.ops.object.mode_set(mode="OBJECT")
-    if previous_active is not None:
-        bpy.context.view_layer.objects.active = previous_active
-    return poles
+        collection = data.collections_all.get(name) or data.collections.new(name)
+        for bone in category_bones:
+            collection.assign(bone)
+    # The twist, blend and palm bones' own collection, before they joined the Deformers.
+    if (legacy := data.collections_all.get("Interpolation")) is not None:
+        data.collections.remove(legacy)
 
 
-def _create_retarget_bones(
-    target: bpy.types.Object,
-    source: bpy.types.Object,
-    source_systems: list[SystemDict],
-) -> dict[str, str]:
-    """Add temporary source bones that follow its skeleton in the target controls' frames, keyed by control name."""
-    source_inverse = source.matrix_world.inverted()
-    to_source = source_inverse.to_3x3() @ target.matrix_world.to_3x3()
-    target_bones = target.data.bones
-    previous_active = bpy.context.view_layer.objects.active
-    bpy.context.view_layer.objects.active = source
-    bpy.ops.object.mode_set(mode="EDIT")
-    edit_bones = source.data.edit_bones
-    helpers = {}
-
-    def add_helper(control_name, parent_name, head, tail, z_axis):
-        parent = edit_bones.get(parent_name)
-        if parent is None or control_name not in target_bones:
-            return
-        name = f"Retarget_{control_name.replace(CONTROL_SUFFIX, '')}"
-        edit_bone = edit_bones.new(name)
-        edit_bone.head, edit_bone.tail = head, tail
-        edit_bone.align_roll(z_axis)
-        edit_bone.use_deform = False
-        edit_bone.parent = parent
-        helpers[control_name] = name
-
-    for system in source_systems:
-        system_type = system.get("type")
-        pelvis_name = system.get("pelvis")
-        if system_type == "spine" and pelvis_name and pelvis_name in edit_bones:
-            hips_bone = target_bones.get("Spine_Hips_Ctrl")
-            if hips_bone is not None:
-                hips_frame = to_source @ hips_bone.matrix_local.to_3x3()
-                head = edit_bones[pelvis_name].head.copy()
-                add_helper(
-                    "Spine_Hips_Ctrl",
-                    pelvis_name,
-                    head,
-                    head + hips_frame.col[1] * hips_bone.length,
-                    hips_frame.col[2].normalized(),
-                )
-        if system_type not in CONTROL_ROLL_REFERENCES:
-            continue
-        reference = (
-            to_source @ mathutils.Vector(CONTROL_ROLL_REFERENCES[system_type])
-        ).normalized()
-        left = (to_source @ mathutils.Vector((1.0, 0.0, 0.0))).normalized()
-        for control_name, source_bone in _followed_bones(system):
-            if source_bone in edit_bones:
-                bone = edit_bones[source_bone]
-                along = bone.tail - bone.head
-                z_axis = reference
-                squared = along - along.dot(left) * left
-                if system_type in ("spine", "head") and squared.length > 1e-6:
-                    # Squared to the midline as the target's control is.
-                    along, z_axis = squared, left.cross(squared).normalized()
-                add_helper(
-                    control_name,
-                    source_bone,
-                    bone.head.copy(),
-                    bone.head + along,
-                    z_axis,
-                )
-
-    bpy.ops.object.mode_set(mode="OBJECT")
-    if previous_active is not None:
-        bpy.context.view_layer.objects.active = previous_active
-    return helpers
+def mappable_bones(armature: bpy.types.Object) -> list[bpy.types.Bone]:
+    """Return the armature's Mappables, the bones in that collection or, without one, every skeleton bone but the twist, blend, palm and Misc bones."""
+    collection = armature.data.collections_all.get(MAPPABLES_COLLECTION)
+    if collection is not None:
+        return list(collection.bones)
+    unmapped = unmapped_bones(armature.data.bones, load_systems(armature))
+    return [
+        bone
+        for bone in armature.data.bones
+        if not is_rig_bone(bone) and bone.name not in unmapped
+    ]
 
 
-def visibility_bones(
-    context: bpy.types.Context,
-    matches: Callable[[bpy.types.Bone | bpy.types.EditBone], bool],
-) -> list[bpy.types.EditBone | bpy.types.PoseBone]:
-    """Return the matching bones whose hide flag a visibility toggle flips, edit bones in edit mode and pose bones otherwise."""
-    armature = context.object
-    if context.mode == "EDIT_ARMATURE":
-        return [bone for bone in armature.data.edit_bones if matches(bone)]
-    return [pose_bone for pose_bone in armature.pose.bones if matches(pose_bone.bone)]
+def drop_weightless_deformers(armature: bpy.types.Object) -> list[str]:
+    """Stop flagging as deforming the bones that no mesh skinned to the armature gives any weight, and return their names."""
+    meshes = [
+        obj
+        for obj in bpy.data.objects
+        if obj.type == "MESH"
+        and any(
+            modifier.type == "ARMATURE" and modifier.object == armature
+            for modifier in obj.modifiers
+        )
+    ]
+    if not meshes:
+        return []
+    weighted = set()
+    for mesh in meshes:
+        indices = {
+            group.group
+            for vertex in mesh.data.vertices
+            for group in vertex.groups
+            if group.weight > 0.0
+        }
+        weighted |= {mesh.vertex_groups[index].name for index in indices}
+    dropped = [
+        bone.name
+        for bone in armature.data.bones
+        if bone.use_deform and bone.name not in weighted
+    ]
+    for name in dropped:
+        armature.data.bones[name].use_deform = False
+    return dropped
 
 
-def deformers_shown(context: bpy.types.Context) -> bool:
-    """Return whether the active armature's deforming bones are shown, judged by the first one."""
-    bones = visibility_bones(context, lambda bone: bone.use_deform)
-    return bool(bones) and not bones[0].hide
+def bone_category(
+    armature: bpy.types.Object, category: str
+) -> bpy.types.BoneCollection | None:
+    """Return the armature's collection for a category, sorting its bones into the categories first when it has none."""
+    if category not in armature.data.collections_all:
+        collect_bones(armature)
+    return armature.data.collections_all.get(category)
 
 
-def controls_shown(context: bpy.types.Context) -> bool:
-    """Return whether the active armature's control rig controls are shown, judged by the first one."""
-    bones = visibility_bones(context, lambda bone: CONTROL_SUFFIX in bone.name)
-    return bool(bones) and not bones[0].hide
+def category_shown(armature: bpy.types.Object, category: str) -> bool:
+    """Return whether the armature shows its bones of a category."""
+    collection = armature.data.collections_all.get(category)
+    return collection is not None and collection.is_visible
+
+
+def show_controls_and_meshes(armature: bpy.types.Object) -> None:
+    """Show the controls and the skinned meshes alone, hiding the other categories and clearing every bone's own hide flag so the collections decide."""
+    for bone in armature.data.bones:
+        bone.hide = False
+    for name in BONE_CATEGORIES:
+        collection = armature.data.collections_all.get(name)
+        if collection is not None:
+            collection.is_visible = name == CONTROLS_COLLECTION
+    show_meshes(armature, True)
+
+
+def meshes_shown(armature: bpy.types.Object) -> bool:
+    """Return whether any mesh skinned to the armature shows in the viewport."""
+    return any(not mesh.hide_get() for mesh in get_skinned_meshes(armature))
+
+
+def show_meshes(armature: bpy.types.Object, shown: bool) -> None:
+    """Show or hide the meshes skinned to the armature, as their eye in the outliner does."""
+    for mesh in get_skinned_meshes(armature):
+        mesh.hide_set(not shown)
 
 
 def has_control_rig(armature: bpy.types.Object) -> bool:
     """Return whether the armature carries Yello control bones."""
     return any(CONTROL_SUFFIX in bone.name for bone in armature.data.bones)
-
-
-class RetargetBinding(NamedTuple):
-    """A target bone that follows a source bone while retargeting."""
-
-    target_bone: str
-    source_bone: str | None
-    location: bool = False
-    rotation: bool = True
-
-
-ROLE_FIELDS: dict[str, tuple[str, ...]] = {
-    "spine": ("pelvis",),
-    "arm": ("shoulder", "upper_arm", "forearm", "hand"),
-    "leg": ("upper_leg", "lower_leg", "foot", "toe"),
-    "head": ("neck", "head"),
-}
-CHAIN_FIELDS: dict[str, str] = {"spine": "vertebrae", "finger": "chain"}
-
-
-def _spread_indices(count: int, total: int) -> list[int]:
-    """Pick count increasing indices out of range(total), keeping both ends."""
-    if count == 1:
-        return [0]
-    return [round(index * (total - 1) / (count - 1)) for index in range(count)]
-
-
-def _pair_chains(
-    source_chain: list[str], target_chain: list[str]
-) -> list[tuple[str, str]]:
-    """Pair two bone chains end to end, spreading the shorter over the longer."""
-    if not source_chain or not target_chain:
-        return []
-    if len(source_chain) <= len(target_chain):
-        indices = _spread_indices(len(source_chain), len(target_chain))
-        return [
-            (bone, target_chain[index]) for bone, index in zip(source_chain, indices)
-        ]
-    indices = _spread_indices(len(target_chain), len(source_chain))
-    return [(source_chain[index], bone) for bone, index in zip(target_chain, indices)]
-
-
-def _system_key(system: SystemDict) -> tuple[Any, Any, Any]:
-    """Return what identifies a system across skeletons: type, side and finger name."""
-    return system.get("type"), system.get("side"), system.get("name")
-
-
-def deform_bindings(
-    source_systems: list[SystemDict], target_systems: list[SystemDict]
-) -> list[RetargetBinding]:
-    """Bind each target deform bone to the source bone playing the same role."""
-    targets = {_system_key(system): system for system in target_systems}
-    bindings = []
-    for source_system in source_systems:
-        target_system = targets.get(_system_key(source_system))
-        if target_system is None:
-            continue
-        system_type = source_system["type"]
-        pairs = [
-            (source_system.get(field), target_system.get(field))
-            for field in ROLE_FIELDS.get(system_type, ())
-        ]
-        chain_field = CHAIN_FIELDS.get(system_type)
-        if chain_field:
-            pairs += _pair_chains(
-                source_system.get(chain_field) or [],
-                target_system.get(chain_field) or [],
-            )
-        pelvis = source_system.get("pelvis")
-        for source_bone, target_bone in pairs:
-            if source_bone and target_bone:
-                bindings.append(
-                    RetargetBinding(
-                        target_bone, source_bone, location=source_bone == pelvis
-                    )
-                )
-    return bindings
-
-
-def control_bindings(source_systems: list[SystemDict]) -> list[RetargetBinding]:
-    """Bind the control rig's controls to the source bones they stand for."""
-    bindings = []
-    for system in source_systems:
-        system_type = system.get("type")
-        side = system.get("side", "L")
-        if system_type == "spine":
-            bindings.append(
-                RetargetBinding("Spine_Hips_Ctrl", system.get("pelvis"), location=True)
-            )
-            vertebrae = system.get("vertebrae") or []
-            if vertebrae:
-                bindings.append(RetargetBinding("Spine_Chest_Ctrl", vertebrae[-1]))
-        elif system_type == "arm":
-            bindings += [
-                RetargetBinding(f"Arm_Shoulder_Ctrl_{side}", system.get("shoulder")),
-                RetargetBinding(f"Arm_Upper_Ctrl_{side}", system.get("upper_arm")),
-                RetargetBinding(f"Arm_Lower_Ctrl_{side}", system.get("forearm")),
-                RetargetBinding(f"Arm_Hand_Ctrl_{side}", system.get("hand")),
-            ]
-        elif system_type == "leg":
-            bindings += [
-                RetargetBinding(
-                    f"Leg_Foot_Ctrl_{side}", system.get("foot"), location=True
-                ),
-                RetargetBinding(f"Leg_Ball_Ctrl_{side}", system.get("toe")),
-            ]
-        elif system_type == "head":
-            bindings += [
-                RetargetBinding("Head_Neck_Ctrl", system.get("neck")),
-                RetargetBinding("Head_Ctrl", system.get("head")),
-            ]
-        elif system_type == "finger":
-            bindings += [
-                RetargetBinding(_finger_ctrl_name(system, index), bone)
-                for index, bone in enumerate(system.get("chain") or [])
-            ]
-    return bindings
-
-
-def retarget_bindings(
-    target: bpy.types.Object,
-    source_systems: list[SystemDict],
-    target_systems: list[SystemDict] | None,
-) -> list[RetargetBinding]:
-    """Bind the target's controls, or its deform bones without a control rig."""
-    if has_control_rig(target):
-        return control_bindings(source_systems)
-    return deform_bindings(source_systems, target_systems or [])
-
-
-def _add_retarget_constraint(
-    target: bpy.types.Object,
-    bone_name: str,
-    source: bpy.types.Object,
-    source_bone: str | None,
-    location: bool = False,
-    rotation: bool = True,
-) -> bool:
-    """Constrain a target bone to a source bone in world space until baked."""
-    if source_bone is None or bone_name not in target.pose.bones:
-        return False
-    if source_bone not in source.pose.bones:
-        return False
-    pose_bone = target.pose.bones[bone_name]
-    if location:
-        constraint = pose_bone.constraints.new("COPY_LOCATION")
-        constraint.name = RETARGET_CONSTRAINT_NAME
-        constraint.target = source
-        constraint.subtarget = source_bone
-        constraint.target_space, constraint.owner_space = "WORLD", "WORLD"
-    if rotation:
-        constraint = pose_bone.constraints.new("COPY_ROTATION")
-        constraint.name = RETARGET_CONSTRAINT_NAME
-        constraint.target = source
-        constraint.subtarget = source_bone
-        constraint.target_space, constraint.owner_space = "WORLD", "WORLD"
-    return True
-
-
-def _match_source_scale(
-    source: bpy.types.Object,
-    source_systems: list[SystemDict],
-    target: bpy.types.Object,
-    target_systems: list[SystemDict] | None,
-) -> None:
-    """Scale the source uniformly so its leg length matches the target's."""
-    source_length = _measure_leg_length(source, source_systems)
-    target_length = _measure_leg_length(target, target_systems)
-    if source_length and target_length:
-        scale_factor = target_length / source_length
-        source.scale = tuple(component * scale_factor for component in source.scale)
-        bpy.context.view_layer.update()
-
-
-def bind_to_source(
-    target: bpy.types.Object,
-    source: bpy.types.Object,
-    source_systems: list[SystemDict],
-    target_systems: list[SystemDict] | None,
-) -> list[str]:
-    """Constrain the target to the rescaled source for baking, returning bound bones."""
-    _match_source_scale(source, source_systems, target, target_systems)
-    bindings = retarget_bindings(target, source_systems, target_systems)
-    if has_control_rig(target):
-        helpers = _create_retarget_bones(target, source, source_systems)
-        bindings = [
-            binding._replace(source_bone=helpers.get(binding.target_bone))
-            for binding in bindings
-        ]
-        pole_bones = _create_source_pole_bones(source, source_systems)
-        bindings += [
-            RetargetBinding(
-                f"Leg_Pole_Ctrl_{side}", bone, location=True, rotation=False
-            )
-            for side, bone in pole_bones.items()
-        ]
-    constrained = []
-    for binding in bindings:
-        if _add_retarget_constraint(
-            target,
-            binding.target_bone,
-            source,
-            binding.source_bone,
-            binding.location,
-            binding.rotation,
-        ):
-            constrained.append(binding.target_bone)
-    return constrained
-
-
-def remove_retarget_constraints(target: bpy.types.Object) -> None:
-    """Remove all retarget constraints previously added to the target's bones."""
-    for pose_bone in target.pose.bones:
-        for constraint in list(pose_bone.constraints):
-            if constraint.name == RETARGET_CONSTRAINT_NAME:
-                pose_bone.constraints.remove(constraint)
 
 
 def apply_adaptive_control_scales(
@@ -3129,7 +2656,7 @@ def apply_adaptive_control_scales(
     go ear to ear over the head and around the back of each ankle, and any control too little skin is found for
     falls back to the perpendicular radius of its deform bone's vertices, or five
     percent of the character's height. The sign on each axis is preserved so that
-    intentional flips (e.g. Spine_Hips_Ctrl) are not overridden.
+    intentional flips (e.g. Spine_Hips_Control) are not overridden.
     """
     _POLE_CONTROL_SCALE = 0.05
 
@@ -3146,7 +2673,7 @@ def apply_adaptive_control_scales(
     shared_reach = np.fmin.reduce(np.array(reaches), axis=0) if reaches else None
     control_to_deform = _build_control_to_deform_map(systems)
     pole_names = {
-        f"Leg_Pole_Ctrl_{system['side']}"
+        f"Leg_Pole_Control_{system['side']}"
         for system in systems
         if system["type"] == "leg"
     }
@@ -3187,6 +2714,8 @@ def apply_adaptive_control_scales(
             fitted = fit_lollipop_to_skin(pose_bone, skin, fit, gap)
         elif fit.shape is ControlShape.SWIVEL:
             fitted = fit_swivel_to_skin(pose_bone, skin, fit, gap)
+        elif fit.shape is ControlShape.FRAME:
+            fitted = fit_frame_to_skin(pose_bone, skin, fit, gap)
         else:
             fitted = fit_control_to_skin(pose_bone, skin, fit, gap)
         if fitted:
@@ -3203,7 +2732,7 @@ def apply_adaptive_control_scales(
                 pose_bone.bone.matrix_local.inverted() @ fit.origins[0]
             )
         scale = radius / shape_half_extent
-        if pose_bone.name == "Spine_Hips_Ctrl":
+        if pose_bone.name == "Spine_Hips_Control":
             scale *= 0.9
         current = pose_bone.custom_shape_scale_xyz
         pose_bone.custom_shape_scale_xyz = (
@@ -3242,7 +2771,8 @@ def setup_spine_splineik(
     curve_name = f"{skeleton.name}_Spine_Curve"
     curve_data = bpy.data.curves.new(curve_name, "CURVE")
     curve_data.dimensions = "3D"
-    curve_data.resolution_u = 12
+    # Fine enough that the curve's path lets fit_spine_curve hold the vertebrae within a hundredth of a millimetre.
+    curve_data.resolution_u = 64
     spline = curve_data.splines.new("BEZIER")
     spline.bezier_points.add(1)
 
@@ -3272,14 +2802,14 @@ def setup_spine_splineik(
 
     hook_hips = curve_obj.modifiers.new("Hook_Hips", "HOOK")
     hook_hips.object = skeleton
-    hook_hips.subtarget = "Spine_Hips_Ctrl"
+    hook_hips.subtarget = "Spine_Hips_Control"
     hook_hips.vertex_indices_set([0, 1, 2])
 
     point_count = len(curve_obj.data.splines[0].bezier_points)
     last_point_start = (point_count - 1) * 3
     hook_chest = curve_obj.modifiers.new("Hook_Chest", "HOOK")
     hook_chest.object = skeleton
-    hook_chest.subtarget = "Spine_Chest_Ctrl"
+    hook_chest.subtarget = "Spine_Chest_Control"
     hook_chest.vertex_indices_set(
         [last_point_start, last_point_start + 1, last_point_start + 2]
     )
@@ -3322,6 +2852,246 @@ def _rest_pole_angle(
     return -angle if x_axis.cross(pole_axis).dot(upper_leg_axis) > 0 else angle
 
 
+def _drive(
+    armature: bpy.types.Object,
+    owner: Any,
+    path: str,
+    expression: str,
+    index: int = -1,
+    properties: dict[str, tuple[str, str]] | None = None,
+    distances: dict[str, tuple[str, str]] | None = None,
+) -> None:
+    """Drive a property by an expression of custom properties on bones, distances between bone heads and the armature's scale `s`."""
+    owner.driver_remove(path, index)
+    driver = owner.driver_add(path, index).driver
+    driver.type = "SCRIPTED"
+    for name, (bone, prop) in (properties or {}).items():
+        variable = driver.variables.new()
+        variable.name, variable.type = name, "SINGLE_PROP"
+        target = variable.targets[0]
+        target.id_type, target.id = "OBJECT", armature
+        target.data_path = f'pose.bones["{bone}"]["{prop}"]'
+    for name, bones in (distances or {}).items():
+        variable = driver.variables.new()
+        variable.name, variable.type = name, "LOC_DIFF"
+        for target, bone in zip(variable.targets, bones):
+            target.id, target.bone_target = armature, bone
+            target.transform_space = "WORLD_SPACE"
+    if distances:
+        variable = driver.variables.new()
+        variable.name, variable.type = "s", "TRANSFORMS"
+        target = variable.targets[0]
+        target.id, target.transform_type = armature, "SCALE_AVG"
+        target.transform_space = "WORLD_SPACE"
+    driver.expression = expression
+
+
+def _add_slider(
+    pose_bone: bpy.types.PoseBone, name: str, value: float, description: str
+) -> None:
+    pose_bone[name] = value
+    pose_bone.id_properties_ui(name).update(
+        min=0.0, max=1.0, default=value, description=description
+    )
+
+
+def _wire_neck(armature: bpy.types.Object, system: SystemDict) -> None:
+    """Stretch the neck from the chest to the head control, turning it by half the head's twist and thinning or thickening it by the head control's Squash."""
+    pose_bones = armature.pose.bones
+    neck = pose_bones.get(system.get("neck") or "")
+    control = pose_bones.get("Head_Control")
+    if neck is None or control is None or not system.get("head"):
+        return
+    _add_twist_transform(
+        armature,
+        neck,
+        f"{CONTROL_RIG_CONSTRAINT_NAME} Twist",
+        control.name,
+        "LOCAL",
+        0.5,
+        "AFTER",
+    )
+    _add_slider(
+        control,
+        SQUASH_PROPERTY,
+        0.5,
+        "How much the neck thins as the head pulls it and thickens as the head pushes it, 1 keeping its volume",
+    )
+    constraint = neck.constraints.new("STRETCH_TO")
+    constraint.name = f"{CONTROL_RIG_CONSTRAINT_NAME} Neck"
+    constraint.target = armature
+    constraint.subtarget = control.name
+    constraint.rest_length = neck.bone.length
+    constraint.volume = "VOLUME_XZX"
+    constraint.keep_axis = "SWING_Y"
+    _drive(
+        armature,
+        constraint,
+        "bulge",
+        "squash",
+        properties={"squash": (control.name, SQUASH_PROPERTY)},
+    )
+
+
+def _squash_spine(
+    armature: bpy.types.Object, constraint: bpy.types.SplineIKConstraint
+) -> None:
+    """Thin the spine as the chest pulls it and thicken it as the chest pushes it, by the chest control's Squash."""
+    control = armature.pose.bones.get("Spine_Chest_Control")
+    if control is None:
+        return
+    _add_slider(
+        control,
+        SQUASH_PROPERTY,
+        0.5,
+        "How much the spine thins as the chest pulls it and thickens as the chest pushes it, 1 keeping its volume",
+    )
+    constraint.xz_scale_mode = "VOLUME_PRESERVE"
+    _drive(
+        armature,
+        constraint,
+        "bulge",
+        "squash",
+        properties={"squash": (control.name, SQUASH_PROPERTY)},
+    )
+
+
+def _hang_angle(armature: bpy.types.Object, system: SystemDict, hang: str) -> float:
+    """Return the turn about the hang bone's X that lines the rest foot up with the line from hip to ankle."""
+    bones = armature.data.bones
+    ankle = bones[system["foot"]].head_local
+    ball = bones[system["toe"]].head_local if system.get("toe") in bones else None
+    x_axis = bones[hang].matrix_local.to_3x3().col[0].normalized()
+
+    def flat(vector: mathutils.Vector) -> mathutils.Vector:
+        return vector - vector.dot(x_axis) * x_axis
+
+    foot = flat(
+        (ball if ball is not None else bones[system["foot"]].tail_local) - ankle
+    )
+    leg = flat(ankle - bones[system["upper_leg"]].head_local)
+    if foot.length < 1e-6 or leg.length < 1e-6:
+        return 0.0
+    return math.atan2(x_axis.dot(foot.cross(leg)), foot.dot(leg))
+
+
+def _wire_leg(armature: bpy.types.Object, system: SystemDict) -> None:
+    """Bend the deform leg to its foot, stretch it by its Stretch, thin it by its Squash, hang the foot once it lifts and have the knee's pole follow the foot by its Follow."""
+    pose_bones = armature.pose.bones
+    side = system["side"]
+    names = {part: leg_internal_name(part, side) for part in LegInternal}
+    control, target, pole = (
+        f"Leg_Foot_Control_{side}",
+        ankle_name(side),
+        f"Leg_Pole_Control_{side}",
+    )
+    upper, lower = system["upper_leg"], system["lower_leg"]
+    if not all(
+        name in pose_bones
+        for name in (*names.values(), control, target, pole, upper, lower)
+    ):
+        return
+    bones = armature.data.bones
+    # Each segment takes the stretch along its own length rather than shearing under the thigh's.
+    bones[lower].inherit_scale = "ALIGNED"
+    reach = bones[upper].length + bones[lower].length
+    foot = bones[system["foot"]].length
+
+    control_pose_bone = pose_bones[control]
+    _add_slider(
+        control_pose_bone,
+        LEG_STRETCH_PROPERTY,
+        0.5,
+        "How far past its length the leg stretches before the foot lifts, 0.5 doubling it and 1 reaching the foot control wherever it goes",
+    )
+    _add_slider(
+        control_pose_bone,
+        SQUASH_PROPERTY,
+        0.5,
+        "How much a stretched leg thins, 1 keeping its volume",
+    )
+    _add_slider(
+        control_pose_bone,
+        LEG_HANG_PROPERTY,
+        0.5,
+        "How far a lifted foot turns down toward the line of the leg",
+    )
+
+    ik = pose_bones[lower].constraints.new("IK")
+    ik.name = CONTROL_RIG_CONSTRAINT_NAME
+    ik.target, ik.subtarget = armature, target
+    ik.pole_target, ik.pole_subtarget = armature, pole
+    ik.chain_count = 2
+    ik.use_stretch = False
+    ik.pole_angle = _rest_pole_angle(armature, upper, lower, pole)
+
+    limit = pose_bones[names[LegInternal.REACH]].constraints.new("LIMIT_DISTANCE")
+    limit.name = CONTROL_RIG_CONSTRAINT_NAME
+    limit.target, limit.subtarget = armature, names[LegInternal.SOCKET]
+    limit.owner_space = limit.target_space = "POSE"
+    limit.limit_mode = "LIMITDIST_INSIDE"
+    _drive(
+        armature,
+        limit,
+        "distance",
+        f"{reach} / max(0.001, 1 - stretch)",
+        properties={"stretch": (control, LEG_STRETCH_PROPERTY)},
+    )
+
+    stretched = f"max(1, d / s / {reach})"
+    for axis in range(3):
+        _drive(
+            armature,
+            pose_bones[upper],
+            "scale",
+            stretched if axis == 1 else f"pow({stretched}, -squash / 2)",
+            axis,
+            properties={"squash": (control, SQUASH_PROPERTY)},
+            distances={"d": (names[LegInternal.SOCKET], target)},
+        )
+
+    hang_pose_bone = pose_bones[names[LegInternal.HANG]]
+    hang_pose_bone.rotation_mode = "XYZ"
+    _drive(
+        armature,
+        hang_pose_bone,
+        "rotation_euler",
+        f"hang * min(1, lag / s / {foot}) * {_hang_angle(armature, system, names[LegInternal.HANG])}",
+        0,
+        properties={"hang": (control, LEG_HANG_PROPERTY)},
+        distances={"lag": (control, names[LegInternal.REACH])},
+    )
+    _follow_foot(armature, side)
+
+
+def _follow_foot(armature: bpy.types.Object, side: str) -> None:
+    """Hang the knee's pole from the root and the foot control, weighted by the pole control's Follow, so it can turn with the foot."""
+    pose_bones = armature.pose.bones
+    space = pose_bones.get(pole_space_name(side))
+    pole = pose_bones.get(f"Leg_Pole_Control_{side}")
+    foot = f"Leg_Foot_Control_{side}"
+    if space is None or pole is None or foot not in pose_bones:
+        return
+    _add_slider(
+        pole,
+        FOLLOW_PROPERTY,
+        0.5,
+        "How much the knee's pole moves and turns with the foot control rather than the root, 1 following the foot",
+    )
+    constraint = space.constraints.new("ARMATURE")
+    constraint.name = CONTROL_RIG_CONSTRAINT_NAME
+    for bone, expression in ((ROOT_CONTROL, "1 - follow"), (foot, "follow")):
+        target = constraint.targets.new()
+        target.target, target.subtarget = armature, bone
+        _drive(
+            armature,
+            target,
+            "weight",
+            expression,
+            properties={"follow": (pole.name, FOLLOW_PROPERTY)},
+        )
+
+
 def wire_deform_constraints(
     armature: bpy.types.Object,
     systems: list[SystemDict],
@@ -3331,11 +3101,11 @@ def wire_deform_constraints(
     armature.data.pose_position = "POSE"
     pose_bones = armature.pose.bones
     for control_name, deform_name in _driven_deform_bones(systems).items():
-        mechanism = mechanism_name(control_name)
+        offset = offset_name(deform_name)
         _add_copy_transforms(
             armature,
             deform_name,
-            mechanism if mechanism in pose_bones else control_name,
+            offset if offset in pose_bones else control_name,
         )
     for system in systems:
         system_type = system["type"]
@@ -3352,29 +3122,17 @@ def wire_deform_constraints(
                     constraint.use_even_divisions = False
                     constraint.use_curve_radius = False
                     constraint.y_scale_mode = "FIT_CURVE"
-                    constraint.xz_scale_mode = "NONE"
+                    _squash_spine(armature, constraint)
+                    fit_spine_curve(armature, spine_curve, vertebrae)
                 _add_spine_twist(armature, vertebrae)
         elif system_type == "leg":
-            side = system["side"]
-            pole_name = f"Leg_Pole_Ctrl_{side}"
-            lower_leg_pose_bone = pose_bones.get(system.get("lower_leg", ""))
-            if lower_leg_pose_bone and pole_name in pose_bones:
-                ik_chain = [k for k in ("upper_leg", "lower_leg") if system.get(k)]
-                constraint = lower_leg_pose_bone.constraints.new("IK")
-                constraint.name = CONTROL_RIG_CONSTRAINT_NAME
-                constraint.target = armature
-                constraint.subtarget = f"Leg_Foot_Ctrl_{side}"
-                constraint.pole_target = armature
-                constraint.pole_subtarget = pole_name
-                constraint.chain_count = len(ik_chain)
-                constraint.use_stretch = False
-                constraint.pole_angle = _rest_pole_angle(
-                    armature, system["upper_leg"], system["lower_leg"], pole_name
-                )
-    for palm, _, control_name in _palms(systems):
+            _wire_leg(armature, system)
+        elif system_type == "head":
+            _wire_neck(armature, system)
+    for palm, first_joint, control_name in _palms(systems):
         palm_pose_bone = pose_bones.get(palm)
-        mechanism = mechanism_name(control_name)
-        target = mechanism if mechanism in pose_bones else control_name
+        offset = offset_name(first_joint)
+        target = offset if offset in pose_bones else control_name
         if palm_pose_bone is None or target not in pose_bones:
             continue
         constraint = palm_pose_bone.constraints.new("STRETCH_TO")
@@ -3384,10 +3142,7 @@ def wire_deform_constraints(
         constraint.rest_length = palm_pose_bone.bone.length
         constraint.volume = "NO_VOLUME"
         constraint.keep_axis = "SWING_Y"
-    wire_driven_bones(armature)
-    for bone in armature.data.bones:
-        if not shown_with_controls(bone.name):
-            bone.hide = True
+    wire_driven_bones(armature, systems)
 
 
 def _add_twist_transform(
@@ -3422,15 +3177,62 @@ def hips_twist_sign(hips_y: Sequence[float], chest_y: Sequence[float]) -> float:
     return 1.0 if sum(h * c for h, c in zip(hips_y, chest_y)) < 0 else -1.0
 
 
+def fit_spine_curve(
+    armature: bpy.types.Object, curve: bpy.types.Object, vertebrae: list[str]
+) -> float:
+    """Bend the spine curve's handles until its Spline IK leaves the vertebrae at rest, and return the farthest any joint stays off, in metres."""
+    pose_bones = [armature.pose.bones[name] for name in vertebrae]
+    start, end = curve.data.splines[0].bezier_points
+
+    def bend(handles: np.ndarray) -> None:
+        start.handle_right = mathutils.Vector(handles[:3])
+        start.handle_left = 2.0 * start.co - start.handle_right
+        end.handle_left = mathutils.Vector(handles[3:])
+        end.handle_right = 2.0 * end.co - end.handle_left
+
+    def miss() -> np.ndarray:
+        bpy.context.view_layer.update()
+        joints = [(bone.head, bone.bone.head_local) for bone in pose_bones[1:]]
+        joints.append((pose_bones[-1].tail, pose_bones[-1].bone.tail_local))
+        return np.concatenate([np.subtract(posed, rest) for posed, rest in joints])
+
+    handles = np.array([*start.handle_right, *end.handle_left])
+    error = miss()
+    best = (np.abs(error).max(), handles)
+    damping = 1e-6
+    for step in range(30):
+        nudge = 1e-3 if step < 10 else 1e-4
+        jacobian = np.empty((len(error), 6))
+        for k in range(6):
+            nudged = handles.copy()
+            nudged[k] += nudge
+            bend(nudged)
+            jacobian[:, k] = (miss() - error) / nudge
+        trial = handles + np.linalg.solve(
+            jacobian.T @ jacobian + damping * np.eye(6), -jacobian.T @ error
+        )
+        bend(trial)
+        trial_error = miss()
+        if np.abs(trial_error).max() < np.abs(error).max():
+            handles, error, damping = trial, trial_error, max(damping / 3.0, 1e-9)
+        else:
+            damping *= 10.0
+        if np.abs(error).max() < best[0]:
+            best = (np.abs(error).max(), handles)
+    bend(best[1])
+    bpy.context.view_layer.update()
+    return float(best[0])
+
+
 def _add_spine_twist(armature: bpy.types.Object, vertebrae: list[str]) -> None:
     """Spread the chest control's twist past the hips control's evenly over the vertebrae, which Spline IK bends but never twists."""
     pose_bones = armature.pose.bones
     bones = armature.data.bones
-    if "Spine_Chest_Ctrl" not in bones or "Spine_Hips_Ctrl" not in bones:
+    if "Spine_Chest_Control" not in bones or "Spine_Hips_Control" not in bones:
         return
     sign = hips_twist_sign(
-        bones["Spine_Hips_Ctrl"].matrix_local.col[1][:3],
-        bones["Spine_Chest_Ctrl"].matrix_local.col[1][:3],
+        bones["Spine_Hips_Control"].matrix_local.col[1][:3],
+        bones["Spine_Chest_Control"].matrix_local.col[1][:3],
     )
     share = 1.0 / len(vertebrae)
     for name in vertebrae:
@@ -3438,8 +3240,8 @@ def _add_spine_twist(armature: bpy.types.Object, vertebrae: list[str]) -> None:
         if pose_bone is None:
             continue
         for target, target_share in (
-            ("Spine_Chest_Ctrl", share),
-            ("Spine_Hips_Ctrl", sign * share),
+            ("Spine_Chest_Control", share),
+            ("Spine_Hips_Control", sign * share),
         ):
             _add_twist_transform(
                 armature,
@@ -3455,80 +3257,55 @@ def _add_spine_twist(armature: bpy.types.Object, vertebrae: list[str]) -> None:
 
 
 def _add_half_swing(
-    armature: bpy.types.Object, pose_bone: bpy.types.PoseBone, target: str
+    armature: bpy.types.Object,
+    pose_bone: bpy.types.PoseBone,
+    target: str,
+    share: float,
 ) -> None:
-    """Swing the bone's Y halfway toward the target's tail."""
+    """Swing the bone's Y toward the target's tail by `share` of the way."""
     constraint = pose_bone.constraints.new("DAMPED_TRACK")
     constraint.name = f"{CONTROL_RIG_CONSTRAINT_NAME} Blend"
     constraint.target = armature
     constraint.subtarget = target
     constraint.head_tail = 1.0
     constraint.track_axis = "TRACK_Y"
-    constraint.influence = 0.5
+    constraint.influence = share
 
 
-def wire_driven_bones(armature: bpy.types.Object) -> None:
-    """Drive rigorous's twist and blend bones from the bones they follow, an elbow's or knee's blend taking half its lower segment's swing and twist, a wrist's or ankle's swinging and twisting about its limb through its hidden bones."""
+def wire_driven_bones(armature: bpy.types.Object, systems: list[SystemDict]) -> None:
+    """Drive the twist and blend bones the systems list by their shares of the bones they follow, a hand's or foot's blend swinging and twisting about its limb through its hidden bones."""
     pose_bones = armature.pose.bones
-    driven = {
-        pose_bone.name: found
-        for pose_bone in pose_bones
-        if (found := driven_bone(pose_bone.name)) and found[0] in pose_bones
-    }
-
-    def twists_of(owner: str) -> int:
-        return sum(
-            1
-            for other, word, _ in driven.values()
-            if other == owner and word == "Twist"
-        )
-
-    for name, (owner, word, number) in driven.items():
-        pose_bone = pose_bones[name]
-        segment = segment_word(owner)
-        if word == "Twist" and segment == "Upper":
+    for name, entry in interpolation_bones(systems).items():
+        pose_bone = pose_bones.get(name)
+        owner, follows = entry["owner"], entry["follows"]
+        if entry["type"] == "palm" or pose_bone is None:
+            continue
+        if owner not in pose_bones or follows not in pose_bones:
+            continue
+        if entry["type"] == "twist":
             _add_twist_transform(
                 armature,
                 pose_bone,
                 f"{CONTROL_RIG_CONSTRAINT_NAME} Twist",
-                owner,
-                "LOCAL",
-                twist_step(number, twists_of(owner), upper=True),
+                follows,
+                "LOCAL" if follows == owner else "LOCAL_OWNER_ORIENT",
+                entry["twist"],
                 "REPLACE",
             )
-        elif word == "Twist":
-            below = [
-                child.name
-                for child in pose_bones[owner].children
-                if child.bone.use_deform
-                and not is_driven(child.name)
-                and chain_joint(child.name) is None
-            ]
-            if len(below) != 1:
-                continue
-            _add_twist_transform(
-                armature,
-                pose_bone,
-                f"{CONTROL_RIG_CONSTRAINT_NAME} Twist",
-                below[0],
-                "LOCAL_OWNER_ORIENT",
-                twist_step(number, twists_of(owner), upper=False),
-                "REPLACE",
-            )
-        elif segment in SEGMENT_WORDS:
-            _add_half_swing(armature, pose_bone, owner)
+        elif not entry["end"]:
+            _add_half_swing(armature, pose_bone, owner, entry["swing"])
             _add_twist_transform(
                 armature,
                 pose_bone,
                 f"{CONTROL_RIG_CONSTRAINT_NAME} Blend Twist",
                 owner,
                 "LOCAL",
-                blend_twist(segment, twists_of(owner)),
+                entry["twist"],
                 "AFTER",
             )
         else:
             limb = pose_bones[owner].parent
-            pivot, aim = blend_mechanism_names(name)
+            pivot, aim = blend_internal_names(name)
             if limb is None or pivot not in pose_bones or aim not in pose_bones:
                 continue
             _add_twist_transform(
@@ -3537,32 +3314,16 @@ def wire_driven_bones(armature: bpy.types.Object) -> None:
                 f"{CONTROL_RIG_CONSTRAINT_NAME} Blend Twist",
                 owner,
                 "LOCAL_OWNER_ORIENT",
-                blend_twist(segment, twists_of(limb.name)),
+                entry["twist"],
                 "REPLACE",
             )
-            _add_half_swing(armature, pose_bones[pivot], aim)
+            _add_half_swing(armature, pose_bones[pivot], aim, entry["swing"])
             constraint = pose_bone.constraints.new("COPY_ROTATION")
             constraint.name = f"{CONTROL_RIG_CONSTRAINT_NAME} Blend"
             constraint.target = armature
             constraint.subtarget = pivot
             constraint.target_space = "LOCAL_OWNER_ORIENT"
             constraint.owner_space = "LOCAL"
-
-
-INTERPOLATION_COLLECTION_NAME: str = "Interpolation"
-
-
-def collect_interpolation_bones(armature_data: bpy.types.Armature) -> int:
-    """Put the twist, blend and palm bones in a bone collection of their own, so the animator can hide them together, and return how many."""
-    bones = [bone for bone in armature_data.bones if interpolation_bone(bone.name)]
-    if not bones:
-        return 0
-    collection = armature_data.collections_all.get(
-        INTERPOLATION_COLLECTION_NAME
-    ) or armature_data.collections.new(INTERPOLATION_COLLECTION_NAME)
-    for bone in bones:
-        collection.assign(bone)
-    return len(bones)
 
 
 def _is_control_rig_spline_ik(constraint: bpy.types.Constraint) -> bool:
@@ -3592,18 +3353,27 @@ def remove_control_rig_containers(skeleton: bpy.types.Object) -> None:
             _remove_object(obj)
 
 
+def _reads_bones(driver: bpy.types.Driver, names: set[str]) -> bool:
+    """Return whether a driver reads any of the named bones, their transforms or their properties."""
+    return any(
+        target.bone_target in names
+        or (
+            target.data_path.startswith("pose.bones[")
+            and target.data_path.split('"')[1] in names
+        )
+        for variable in driver.variables
+        for target in variable.targets
+    )
+
+
 def remove_control_rig_bones(skeleton: bpy.types.Object) -> None:
-    """Remove all control bones (identified by the _Ctrl suffix), any constraints targeting them and every constraint the control rig named.
+    """Remove every control, guide and internal bone, any constraints targeting them and every constraint the control rig named.
 
     The spine Spline IK constraint and its curve are removed too.
     Should be called in POSE mode. Internally switches to EDIT mode to delete bones,
     then returns to OBJECT mode.
     """
-    control_bone_names = {
-        b.name
-        for b in skeleton.data.bones
-        if shown_with_controls(b.name) or MECHANISM_SUFFIX in b.name
-    }
+    control_bone_names = {b.name for b in skeleton.data.bones if is_rig_bone(b)}
     spine_curves = []
     for pose_bone in skeleton.pose.bones:
         for constraint in list(pose_bone.constraints):
@@ -3619,17 +3389,28 @@ def remove_control_rig_bones(skeleton: bpy.types.Object) -> None:
                 pose_bone.constraints.remove(constraint)
     for curve_object in spine_curves:
         _remove_object(curve_object)
-    collection = skeleton.data.collections_all.get(INTERPOLATION_COLLECTION_NAME)
-    if collection is not None:
-        skeleton.data.collections.remove(collection)
+    for name in (INTERNALS_COLLECTION, CONTROLS_COLLECTION, "Interpolation"):
+        collection = skeleton.data.collections_all.get(name)
+        if collection is not None:
+            skeleton.data.collections.remove(collection)
     if skeleton.animation_data:
         for fcurve in list(skeleton.animation_data.drivers):
             path = fcurve.data_path
-            if (
-                path.startswith("pose.bones[")
-                and path.split('"')[1] in control_bone_names
+            if path.startswith("pose.bones[") and (
+                path.split('"')[1] in control_bone_names
+                or f'constraints["{CONTROL_RIG_CONSTRAINT_NAME}' in path
+                or _reads_bones(fcurve.driver, control_bone_names)
             ):
                 skeleton.animation_data.drivers.remove(fcurve)
+    for system in load_systems(skeleton) or []:
+        if system.get("type") != "leg":
+            continue
+        upper = skeleton.pose.bones.get(system.get("upper_leg") or "")
+        if upper is not None:
+            upper.scale = (1.0, 1.0, 1.0)
+        lower = skeleton.data.bones.get(system.get("lower_leg") or "")
+        if lower is not None:
+            lower.inherit_scale = "FULL"
     if not control_bone_names:
         return
     for bone in skeleton.data.bones:

@@ -23,7 +23,7 @@ def export_fbx(
     """Export objects to FBX with rigging-friendly defaults."""
     if object_types is None:
         object_types = {"MESH", "ARMATURE"}
-    with contexts.SelectionContext():
+    with contexts.SelectionContext(), contexts.DeformingMappablesContext(objects):
         select_objects(objects)
         make_writable(filename)
         bpy.ops.export_scene.fbx(
@@ -53,7 +53,7 @@ def export_gltf(
     save_settings: bool = False,
 ) -> None:
     """https://docs.blender.org/api/current/bpy.ops.export_scene.html#module-bpy.ops.export_scene"""
-    with contexts.SelectionContext():
+    with contexts.SelectionContext(), contexts.DeformingMappablesContext(objects):
         select_objects(objects)
         make_writable(filename)
         bpy.ops.export_scene.gltf(

@@ -1,5 +1,4 @@
 import math
-from collections.abc import Callable
 
 import bpy
 import mathutils
@@ -113,13 +112,17 @@ class ImportSkeletonOperator(bpy.types.Operator, ImportHelper):
             _prepare_armature(context, armature, actions, self.apply_transforms)
             for armature in armatures
         )
+        weightless = sum(
+            len(rigging.drop_weightless_deformers(armature)) for armature in armatures
+        )
         if armatures:
             misc.select_objects(armatures)
         meshes = sum(obj.type == "MESH" for obj in imported)
         self.report(
             {"INFO"},
             f"Imported {len(armatures)} armature(s), {meshes} mesh(es) and "
-            f"{len(actions)} action(s), and fitted {fitted} bone lengths.",
+            f"{len(actions)} action(s), fitted {fitted} bone lengths and stopped "
+            f"{weightless} bones carrying no skin from deforming.",
         )
         return {"FINISHED"}
 
@@ -141,28 +144,43 @@ def _minimize_bone_roll(bone: bpy.types.EditBone) -> None:
 SHOW_MODES: set[str] = {"OBJECT", "POSE", "EDIT_ARMATURE"}
 
 
-def _toggle_bone_visibility(
-    context: bpy.types.Context,
-    matches: Callable[[bpy.types.Bone | bpy.types.EditBone], bool],
-) -> bool:
-    """Hide or show every matching bone together, following the first one, and return whether any matched."""
-    bones = rigging.visibility_bones(context, matches)
-    if not bones:
-        return False
-    should_hide = not bones[0].hide
-    for bone in bones:
-        bone.hide = should_hide
-    return True
+class ToggleBoneCategoryOperator(bpy.types.Operator):
+    """Show or hide one category of the armature's bones, through its bone collection."""
 
-
-class ToggleDeformerVisibilityOperator(bpy.types.Operator):
-    """Toggle the visibility of all deforming bones uniformly based on the first one."""
-
-    bl_idname = "armature.toggle_deformer_visibility"
-    bl_label = "Show Deformers"
+    bl_idname = "armature.toggle_bone_category"
+    bl_label = "Show Bone Category"
     bl_description = (
-        "Show or hide all deforming bones together, based on the state of the first one"
+        "Show or hide the active armature's bones of this category. A bone shows "
+        "while any category it belongs to is shown"
     )
+
+    category: bpy.props.EnumProperty(
+        name="Category",
+        items=[
+            (
+                rigging.DEFORMERS_COLLECTION,
+                "Deformers",
+                "The bones that carry the skin",
+            ),
+            (
+                rigging.MAPPABLES_COLLECTION,
+                "Mappables",
+                (
+                    "The skeleton's bones that retargeting maps, exported with the "
+                    "deformers whether or not they carry skin"
+                ),
+            ),
+            (
+                rigging.INTERNALS_COLLECTION,
+                "Internals",
+                (
+                    "The control rig's hidden bones carrying the controls' motion to "
+                    "the skeleton"
+                ),
+            ),
+            (rigging.CONTROLS_COLLECTION, "Controls", "The control rig's controls"),
+        ],
+    )  # pyright: ignore [reportInvalidTypeForm]
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -171,10 +189,22 @@ class ToggleDeformerVisibilityOperator(bpy.types.Operator):
             return False
         return context.mode in SHOW_MODES
 
+    @classmethod
+    def description(
+        cls, context: bpy.types.Context, properties: bpy.types.OperatorProperties
+    ) -> str:
+        return (
+            cls.bl_rna.properties["category"]
+            .enum_items[properties.category]
+            .description
+        )
+
     def execute(self, context: bpy.types.Context) -> set[str]:
-        if not _toggle_bone_visibility(context, lambda bone: bone.use_deform):
-            self.report({"WARNING"}, "No deforming bones found.")
+        collection = rigging.bone_category(context.object, self.category)
+        if collection is None:
+            self.report({"WARNING"}, f"No {self.category.lower()} found.")
             return {"CANCELLED"}
+        collection.is_visible = not collection.is_visible
         return {"FINISHED"}
 
 
@@ -205,47 +235,52 @@ class ToggleInFrontOperator(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class ToggleControlRigVisibilityOperator(bpy.types.Operator):
-    """Toggle the visibility of all control rig controls uniformly based on the first one."""
+class ToggleMeshesOperator(bpy.types.Operator):
+    """Toggle showing the meshes skinned to the selected armatures, following the active one."""
 
-    bl_idname = "armature.toggle_control_rig_visibility"
-    bl_label = "Show Control Rig"
-    bl_description = "Show or hide all control rig controls together, based on the state of the first one"
+    bl_idname = "armature.toggle_meshes"
+    bl_label = "Show Mesh"
+    bl_description = "Show or hide the meshes skinned to the selected armatures, based on the state of the active one"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
-        if obj is None or obj.type != "ARMATURE" or not obj.select_get():
-            return False
-        return context.mode in SHOW_MODES and rigging.has_control_rig(obj)
+        return (
+            obj is not None
+            and obj.type == "ARMATURE"
+            and obj.select_get()
+            and context.mode in SHOW_MODES
+        )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        if not _toggle_bone_visibility(
-            context, lambda bone: rigging.shown_with_controls(bone.name)
-        ):
-            self.report({"WARNING"}, "No control rig controls found.")
-            return {"CANCELLED"}
+        shown = not rigging.meshes_shown(context.object)
+        for armature in context.selected_objects:
+            if armature.type == "ARMATURE":
+                rigging.show_meshes(armature, shown)
         return {"FINISHED"}
 
 
-class ToggleControlInfluenceOperator(bpy.types.Operator):
-    """Toggle tinting the skin the active control moves, following the active armature."""
+class ToggleInfluenceOperator(bpy.types.Operator):
+    """Toggle tinting the skin the active bone moves, following the active armature."""
 
-    bl_idname = "armature.toggle_control_influence"
-    bl_label = "Show Control Influence"
-    bl_description = "Tint the skin the active control moves in its color while posing, on the selected armatures"
+    bl_idname = "armature.toggle_influence"
+    bl_label = "Show Influence"
+    bl_description = (
+        "Tint the skin the active bone moves while posing, a control's in its color "
+        "and a deforming bone's own weights, on the selected armatures"
+    )
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.object
         if obj is None or obj.type != "ARMATURE" or not obj.select_get():
             return False
-        return context.mode in SHOW_MODES and rigging.has_control_rig(obj)
+        return context.mode in SHOW_MODES
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         shown = not rigging.influence_shown(context.object)
         for armature in context.selected_objects:
-            if armature.type == "ARMATURE" and rigging.has_control_rig(armature):
+            if armature.type == "ARMATURE":
                 armature.data[rigging.SHOW_INFLUENCE_PROPERTY_NAME] = shown
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
@@ -555,9 +590,9 @@ class BuildControlRigOperator(bpy.types.Operator):
                 "Loose",
                 (
                     "Build over a skeleton you must not modify, such as a Mixamo or Meshy "
-                    "import you want to keep animation compatible. Hidden offset bones "
-                    "bridge each control to its deform bone, so the controls match strict "
-                    "mode while the deform skeleton stays untouched and source animations "
+                    "import you want to keep animation compatible. A hidden driver bone "
+                    "bridges a control only where it can't take its deform bone's frame, "
+                    "so the controls match strict mode while the deform skeleton stays untouched and source animations "
                     "still load in the engine"
                 ),
             ),
@@ -568,7 +603,7 @@ class BuildControlRigOperator(bpy.types.Operator):
     reclassify: bpy.props.BoolProperty(
         name="Re-classify Bones",
         description=(
-            "Classify the bones again with Ollama instead of reusing the result "
+            "Ask rigorous for the bones' systems again instead of reusing the ones "
             "stored on the armature from a previous build. Enable this after adding, "
             "removing, or renaming bones"
         ),
@@ -603,15 +638,13 @@ class BuildControlRigOperator(bpy.types.Operator):
 
         systems = None if self.reclassify else rigging.load_systems(skeleton)
         if systems is None:
-            systems, message, raw = rigging.classify_skeleton(skeleton)
-            self.report({"INFO"}, f"Ollama: {raw}")
+            systems, message = rigging.classify_skeleton(skeleton)
             if not systems:
                 self.report({"ERROR"}, message)
                 return {"CANCELLED"}
             self.report({"INFO"}, message)
         else:
             self.report({"INFO"}, "Reusing stored bone classification.")
-        systems = rigging.with_chains(systems, skeleton)
 
         if self.apply_transform:
             objects = [skeleton] + misc.get_children(skeleton, recursive=True)
@@ -638,7 +671,9 @@ class BuildControlRigOperator(bpy.types.Operator):
 
         bpy.ops.object.mode_set(mode="EDIT")
         fitted = rigging.fit_bone_lengths(
-            skeleton.data.edit_bones, max(skeleton.matrix_world.to_scale())
+            skeleton.data.edit_bones,
+            max(skeleton.matrix_world.to_scale()),
+            set(rigging.interpolation_bones(systems)),
         )
         if fitted:
             self.report({"INFO"}, f"Fitted {fitted} bone lengths to their children.")
@@ -663,8 +698,15 @@ class BuildControlRigOperator(bpy.types.Operator):
                     "tail": edit_bone.tail.copy(),
                     "roll": edit_bone.roll,
                 }
+        skeleton_bone_names = {edit_bone.name for edit_bone in skeleton.data.edit_bones}
         rigging.build_control_bones(skeleton.data, systems, bone_data, self.mode)
         rigging.build_hitbox_control_bones(skeleton.data, hitbox_bone_data)
+        internals = [
+            edit_bone.name
+            for edit_bone in skeleton.data.edit_bones
+            if edit_bone.name not in skeleton_bone_names
+            and not rigging.shown_with_controls(edit_bone.name)
+        ]
         bpy.ops.object.mode_set(mode="OBJECT")
 
         prefix = skeleton.name
@@ -696,12 +738,13 @@ class BuildControlRigOperator(bpy.types.Operator):
         rigging.wire_deform_constraints(skeleton, systems, spine_curve)
         rigging.wire_hitbox_constraints(skeleton, hitbox_bone_names)
         bpy.ops.object.mode_set(mode="OBJECT")
-        rigging.collect_interpolation_bones(skeleton.data)
+        rigging.collect_bones(skeleton, internals, systems)
+        rigging.show_controls_and_meshes(skeleton)
 
         rigging.store_systems(skeleton, systems)
 
         skeleton.show_in_front = False
-        skeleton.data.display_type = "WIRE"
+        skeleton.data.display_type = "OCTAHEDRAL"
         skeleton.data.show_bone_custom_shapes = True
         skeleton.data.show_bone_colors = True
 
@@ -730,9 +773,7 @@ class RemoveControlRigOperator(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         skeleton = context.object
         control_bone_names = [
-            b.name
-            for b in skeleton.data.bones
-            if rigging.shown_with_controls(b.name) or rigging.MECHANISM_SUFFIX in b.name
+            b.name for b in skeleton.data.bones if rigging.is_rig_bone(b)
         ]
         if not control_bone_names:
             self.report({"WARNING"}, "No control rig bones found.")

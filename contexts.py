@@ -4,6 +4,8 @@ from typing import Self
 
 import bpy
 
+from . import rigging
+
 TRANSFORM_PROPERTY_NAMES = (
     "location",
     "rotation_quaternion",
@@ -203,3 +205,29 @@ class SelectionContext:
             bpy.context.view_layer.objects.active = self.active
         except ReferenceError:
             pass
+
+
+class DeformingMappablesContext:
+    """A context that flags the armatures' Mappables as deforming, so a deform-only export keeps them, and restores the flags on exit."""
+
+    def __init__(self, objects: list[bpy.types.Object]) -> None:
+        self.bones: list[tuple[bpy.types.Bone, bool]] = [
+            (bone, bone.use_deform)
+            for armature in objects
+            if armature.type == "ARMATURE"
+            for bone in rigging.mappable_bones(armature)
+        ]
+
+    def __enter__(self) -> Self:
+        for bone, _ in self.bones:
+            bone.use_deform = True
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        exc_traceback: TracebackType | None,
+    ) -> None:
+        for bone, use_deform in self.bones:
+            bone.use_deform = use_deform
