@@ -6,7 +6,7 @@ id = "yello"
 version = "0.1.0"
 name = "Yello"
 tagline = "Addon to simplify common operations"
-maintainer = "Playshetic <hey@playshetic.com>"
+maintainer = "Douglas Lassance"
 # Supported types: "add-on", "theme"
 type = "add-on"
 
