@@ -60,4 +60,3 @@ commented out code.
 - Do not use header style comments to group methods or classes. Use docstrings on classes and methods to explain their purpose instead.
 - Do not use spaces to align operators or values. Rely on consistent indentation and formatting.
 - Do not use abbreviations or acronyms in variable, parameter, or function names. Write names out in full: `control_rig` not `cr`, `skeleton` not `skel_obj`, `pose_bones` not `pbs`, `edit_bones` not `ebs`, `bone_data` not `bd`, `mesh_builder` not `bm`, `constraint` not `c`, `pose_bone` not `pb`. Single letters are acceptable only as standard loop indices (`i`, `j`) or in short mathematical formulas where the meaning is self evident.
-- Bone names follow the same rule: `_Control` and `_Guide`, never `_Ctrl`, `MCH` or `IK`. The control rig's internal bones carry no category word, their collection says what they are, and are named for what they do, like `Leg_Ankle_L` or `Arm_Upper_Offset_L`.
