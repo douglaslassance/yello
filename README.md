@@ -50,8 +50,6 @@ Every shortcut Yello adds is listed in its add-on preferences, under Keymap, whe
 - **Remove Control Rig**: Remove all control bones and their constraints from the armature.
 
 ### Animation
-- **Import Animation**: Match a source armature's bones to this skeleton's control rig using Ollama, bake the animation to keyframes, then remove the constraints.
-- **Transfer Animation**: Transfer actions to selected armatures using Ollama-based bone matching. Copy rewrites the curves for rigs that share a rest pose, while Bake keys the motion from the source armature and compensates for different bone axes, rotation modes and proportions.
 - **Export Animation**: Export the selection to an animated FBX.
 - **Export Animated Mesh**: Export selected animated meshes to Alembic, or to a vertex animation texture. That is a GLB of the first frame, whose second UV map holds each vertex's texel, and a float EXR with every frame's world space positions. Normals are packed into the EXR's alpha by default, or go in its bottom half, in a separate `_normals.png`, or nowhere.
 - **Export Actions**: Export all actions on the selected armature to GLB, baking deform bone transforms and excluding control rig bones.
