@@ -4,7 +4,8 @@ from typing import Self
 
 import bpy
 
-from . import rigging
+# The bone collection a rigorous rig gathers the bones retargeting maps into.
+MAPPABLES_COLLECTION: str = "Mappables"
 
 TRANSFORM_PROPERTY_NAMES = (
     "location",
@@ -207,6 +208,12 @@ class SelectionContext:
             pass
 
 
+def _mappables(armature: bpy.types.Object) -> list[bpy.types.Bone]:
+    """Return the bones in the armature's Mappables collection, none when it has no such collection."""
+    collection = armature.data.collections_all.get(MAPPABLES_COLLECTION)
+    return list(collection.bones) if collection is not None else []
+
+
 class DeformingMappablesContext:
     """A context that flags the armatures' Mappables as deforming, so a deform-only export keeps them, and restores the flags on exit."""
 
@@ -215,7 +222,7 @@ class DeformingMappablesContext:
             (bone, bone.use_deform)
             for armature in objects
             if armature.type == "ARMATURE"
-            for bone in rigging.mappable_bones(armature)
+            for bone in _mappables(armature)
         ]
 
     def __enter__(self) -> Self:
