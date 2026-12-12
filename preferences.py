@@ -14,6 +14,11 @@ class YelloPreferences(bpy.types.AddonPreferences):
         description="Claim files with Git Along when making them writable",
         default=True,
     )
+    use_git_lfs: bpy.props.BoolProperty(
+        name="Git LFS",
+        description="Lock files Git LFS marks as lockable when making them writable",
+        default=True,
+    )
     use_perforce: bpy.props.BoolProperty(
         name="Perforce",
         description="Open files for edit in Perforce when making them writable",
@@ -30,6 +35,7 @@ class YelloPreferences(bpy.types.AddonPreferences):
         layout.label(text="Make Writable")
         column = layout.column()
         column.prop(self, "use_git_along")
+        column.prop(self, "use_git_lfs")
         column.prop(self, "use_perforce")
         column.prop(self, "use_plastic")
         layout.label(text="Keymap")
