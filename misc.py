@@ -1,6 +1,8 @@
 import logging
 import os
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import bpy
@@ -43,14 +45,6 @@ def remove_object_from_all_collections(obj: bpy.types.Object) -> None:
     bpy.data.scenes["Scene"].collection.objects.link(obj)
 
 
-# Commands each version control system tries in turn, keyed by the preference that enables it.
-CHECKOUT_COMMANDS: dict[str, list[list[str]]] = {
-    "use_git_along": [["git", "along", "claim"]],
-    "use_perforce": [["p4", "edit"]],
-    "use_plastic": [["cm", "checkout"], ["cm", "partial", "checkout"]],
-}
-
-
 def run_command(command: list[str], directory: str) -> int:
     process = subprocess.Popen(
         command,
@@ -67,12 +61,41 @@ def run_command(command: list[str], directory: str) -> int:
     return process.returncode
 
 
-def lock_file(filename: str) -> bool | int:
-    """Lock a file using Git LFS."""
-    if not os.path.exists(filename):
+def is_lockable_in_git_lfs(directory: str, basename: str) -> bool:
+    """Return whether Git LFS keeps the file read-only until it is locked."""
+    try:
+        result = subprocess.run(
+            ["git", "check-attr", "lockable", "--", basename],
+            cwd=directory,
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+    except FileNotFoundError:
         return False
-    directory, basename = os.path.split(os.path.abspath(filename))
-    return run_command(["git", "lfs", "lock", basename], directory)
+    return result.stdout.strip().endswith(": set")
+
+
+@dataclass(frozen=True)
+class VersionControlSystem:
+    """How Make Writable checks out a file with one version control system."""
+
+    setting: str
+    # Tried in turn until one succeeds.
+    commands: list[list[str]]
+    applies_to: Callable[[str, str], bool] = lambda directory, basename: True
+
+
+VERSION_CONTROL_SYSTEMS: list[VersionControlSystem] = [
+    VersionControlSystem("use_git_along", [["git", "along", "claim"]]),
+    VersionControlSystem(
+        "use_git_lfs", [["git", "lfs", "lock"]], applies_to=is_lockable_in_git_lfs
+    ),
+    VersionControlSystem("use_perforce", [["p4", "edit"]]),
+    VersionControlSystem(
+        "use_plastic", [["cm", "checkout"], ["cm", "partial", "checkout"]]
+    ),
+]
 
 
 def make_writable(filename: str) -> None:
@@ -81,10 +104,12 @@ def make_writable(filename: str) -> None:
         return
     preferences = bpy.context.preferences.addons[__package__].preferences
     directory, basename = os.path.split(os.path.abspath(filename))
-    for setting, commands in CHECKOUT_COMMANDS.items():
-        if not getattr(preferences, setting):
+    for system in VERSION_CONTROL_SYSTEMS:
+        if not getattr(preferences, system.setting):
             continue
-        for command in commands:
+        if not system.applies_to(directory, basename):
+            continue
+        for command in system.commands:
             try:
                 if run_command(command + [basename], directory) == 0:
                     break
