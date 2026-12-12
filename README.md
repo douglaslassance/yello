@@ -1,12 +1,12 @@
-# yello
+# Yello
 
 Yello aims to make common Blender operations more efficient. You may wonder where the name Yello comes from. Blender is named after one song of the Swiss electronic band [Yello](https://en.wikipedia.org/wiki/Yello).
 
-## Pre-requisites
+## Requirements
 
 - Blender >=3.6
 
-## Installation
+## Install
 
 Drag and drop [this link](https://github.com/playsthetic/yello/archive/refs/heads/main.zip) on Blender's main window.
 
