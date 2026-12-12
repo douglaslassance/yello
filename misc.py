@@ -43,10 +43,18 @@ def remove_object_from_all_collections(obj: bpy.types.Object) -> None:
     bpy.data.scenes["Scene"].collection.objects.link(obj)
 
 
-def run_command(command: list[str]) -> int:
+# Commands each version control system tries in turn, keyed by the preference that enables it.
+CHECKOUT_COMMANDS: dict[str, list[list[str]]] = {
+    "use_git_along": [["git", "along", "claim"]],
+    "use_perforce": [["p4", "edit"]],
+    "use_plastic": [["cm", "checkout"], ["cm", "partial", "checkout"]],
+}
+
+
+def run_command(command: list[str], directory: str) -> int:
     process = subprocess.Popen(
         command,
-        cwd=os.path.dirname(bpy.data.filepath),
+        cwd=directory,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -59,36 +67,30 @@ def run_command(command: list[str]) -> int:
     return process.returncode
 
 
-def run_gitalong_command(command: list[str]) -> int | None:
-    try:
-        return run_command(["gitalong"] + command)
-    except FileNotFoundError:
-        logger.warning("Gitalong not found.")
-    return None
-
-
 def lock_file(filename: str) -> bool | int:
     """Lock a file using Git LFS."""
     if not os.path.exists(filename):
         return False
-    command = ["git", "lfs", "lock", os.path.join(".", os.path.basename(filename))]
-    return run_command(command)
+    directory, basename = os.path.split(os.path.abspath(filename))
+    return run_command(["git", "lfs", "lock", basename], directory)
 
 
-def has_conflict(filename: str) -> bool | int | None:
-    """Check if Gitalong says we'd have a conflicting touching this file."""
+def make_writable(filename: str) -> None:
+    """Check out a file with every version control system enabled in the preferences."""
     if not os.path.exists(filename):
-        return False
-    command = ["has-conflict", os.path.join(".", os.path.basename(filename))]
-    return run_gitalong_command(command)
-
-
-def make_writable(filename: str) -> bool | int | None:
-    """Make file writable safely using Gitalong."""
-    if not os.path.exists(filename):
-        return False
-    command = ["make-writable", os.path.join(".", os.path.basename(filename))]
-    return run_gitalong_command(command)
+        return
+    preferences = bpy.context.preferences.addons[__package__].preferences
+    directory, basename = os.path.split(os.path.abspath(filename))
+    for setting, commands in CHECKOUT_COMMANDS.items():
+        if not getattr(preferences, setting):
+            continue
+        for command in commands:
+            try:
+                if run_command(command + [basename], directory) == 0:
+                    break
+            except FileNotFoundError:
+                logger.debug("%s not found.", command[0])
+                break
 
 
 def get_projected_vector(

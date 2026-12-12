@@ -23,7 +23,7 @@ The plugin introduces a couple automated event handlers for opening or saving fi
 Every shortcut Yello adds is listed in its add-on preferences, under Keymap, where it can be rebound or turned off.
 
 ### File
-- **Make Writable**: Perform a Gitalong make-writable on the current file.
+- **Make Writable**: Check out the current file with [Git Along](https://github.com/douglaslassance/git-along), Perforce or Plastic SCM. Exports do the same for the files they overwrite. Each system can be turned off in the add-on preferences, which saves time when it is never used.
 - **Open Containing Folder**: Open the folder containing the current file in the OS file browser.
 
 ### Modeling

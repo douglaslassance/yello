@@ -10,7 +10,7 @@ from .. import misc
 class MakeWritableOperator(bpy.types.Operator):
     bl_idname = "object.make_writable"
     bl_label = "Make Writable"
-    bl_description = "Perform a Gitalong make writable on the current file"
+    bl_description = "Check out the current file with the version control systems enabled in the preferences"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
