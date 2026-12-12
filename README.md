@@ -8,7 +8,7 @@ Yello aims to make common Blender operations more efficient. You may wonder wher
 
 ## Install
 
-Drag and drop [this link](https://github.com/playsthetic/yello/archive/refs/heads/main.zip) on Blender's main window.
+Drag [this link](https://github.com/playsthetic/yello/archive/refs/heads/main.zip) on Blender's main window.
 
 ## Usage
 
@@ -23,7 +23,7 @@ The plugin introduces a couple automated event handlers for opening or saving fi
 Every shortcut Yello adds is listed in its add-on preferences, under Keymap, where it can be rebound or turned off.
 
 ### File
-- **Make Writable**: Perform a Gitalong make-writable on the current file.
+- **Make Writable**: Check out the current file with [Git Along](https://github.com/douglaslassance/git-along), Perforce or Plastic SCM. Exports do the same for the files they overwrite. Each system can be turned off in the add-on preferences, which saves time when it is never used.
 - **Open Containing Folder**: Open the folder containing the current file in the OS file browser.
 
 ### Modeling
@@ -56,25 +56,11 @@ Every shortcut Yello adds is listed in its add-on preferences, under Keymap, whe
 
 ### Requirements
 
-- [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - Visual Studio Code
+- [uv](https://docs.astral.sh/uv/getting-started/installation/), optional
 
-Open the project with Visual Studio Code and make sure to install the recommended extensions, most importantly [Blender Development](https://marketplace.visualstudio.com/items?itemName=JacquesLucke.blender-development). Once done, open a Visual Studio Code terminal and run:
-
-```bash
-uv sync
-```
-
-This creates a `.venv` with the development dependencies, which Visual Studio Code should now pick up.
-
-Run the `Blender: Start` Visual Studio Command to launch Blender with the debugger.
+Open the project with Visual Studio Code and make sure to install the recommended extensions, most importantly [Blender Development](https://marketplace.visualstudio.com/items?itemName=JacquesLucke.blender-development). Run the `Blender: Start` Visual Studio Code command to launch Blender with the debugger.
 
 When Yello runs from a git checkout, it reloads itself within a second of any change to its Python files, so Blender never needs a restart. A change that fails to load is printed to the console, and Yello tries again on the next change.
 
-To run the same checks as CI:
-
-```bash
-uv run ruff format --check
-uv run ruff check
-uv run pytest
-```
+Blender runs Yello with its own Python, so it needs nothing else. Running `uv sync` only helps the editor. It creates a `.venv` with [fake-bpy-module](https://github.com/nutti/fake-bpy-module), for autocompletion of Blender's API, and the Ruff version CI checks with, so formatting on save matches it.
