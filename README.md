@@ -4,7 +4,7 @@ Yello aims to make common Blender operations more efficient. You may wonder wher
 
 ## Requirements
 
-- Blender >=3.6
+- Blender >=4.2
 
 ## Install
 
